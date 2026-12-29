@@ -173,16 +173,17 @@ Copilot connects through a **custom federated connector** (Microsoft 365 admin c
 
 The connector form takes an OAuth registration ID rather than performing Dynamic Client Registration, so register a client by hand first:
 
-1. **Register an OAuth client with this server.** `POST https://<your-domain>/register` with the Teams redirect URI; keep the returned `client_id` and `client_secret`:
+1. **Allow the Teams host:** add `teams.microsoft.com` to `ALLOWED_REDIRECT_HOSTS` in `.env`, then run `docker compose up -d`. **Register an OAuth client with this server:** `POST https://<your-domain>/register` with the Teams redirect URI; keep the returned `client_id` and `client_secret`:
    ```bash
    curl -s -X POST https://<your-domain>/register -H "Content-Type: application/json" -d '{"client_name":"Microsoft 365 Copilot","redirect_uris":["https://teams.microsoft.com/api/platform/v1.0/oAuthRedirect"]}'
    ```
 2. **Register it in the [Teams Developer Portal](https://dev.teams.microsoft.com/)** (**Tools** → **OAuth client registration**): client ID/secret from step 1, authorization endpoint `https://<your-domain>/authorize`, token and refresh endpoints `https://<your-domain>/token`, PKCE on. Copy the **OAuth client registration ID** it produces.
 3. **Create the connector** in the admin center: base URL `https://<your-domain>/mcp`, and paste the registration ID.
 4. **Scope the rollout.** A new connector defaults to visible to everyone in the tenant — restrict it right after creating it. Users still need the Acumatica `MCP Access` gate like any other client.
-5. After a server upgrade that changes the tool list, users must disconnect and reconnect the connector in Copilot (**Settings** → **Sources**) to reload it.
+5. **Log in once within 7 days.** A registered client that nobody has logged in with is deleted after that.
+6. After a server upgrade that changes the tool list, users must disconnect and reconnect the connector in Copilot (**Settings** → **Sources**) to reload it.
 
-Microsoft's reference: [Set up custom federated connectors](https://learn.microsoft.com/microsoft-365/copilot/connectors/set-up-custom-federated-connectors). Steps 1, 4 and 5 are as reported by the contributor who production-tested this ([PR #3](https://github.com/hallboys/MCP4Acumatica/pull/3)); the redirect URI and portal fields match Microsoft's docs.
+Microsoft's reference: [Set up custom federated connectors](https://learn.microsoft.com/microsoft-365/copilot/connectors/set-up-custom-federated-connectors). The registration in step 1 and steps 4 and 6 are as reported by the contributor who production-tested this ([PR #3](https://github.com/hallboys/MCP4Acumatica/pull/3)); the redirect URI and portal fields match Microsoft's docs.
 
 ## Available Tools
 
@@ -331,7 +332,8 @@ To use it, point Claude at the skill directory, or copy it into your own `.claud
 - **No stored credentials.** The MCP server does not store Acumatica passwords. It uses OAuth 2.0 authorization code flow -- users authenticate directly with Acumatica.
 - **Per-user tokens.** Each user's Acumatica access token is stored in the server's database, scoped to their username. Refresh tokens are encrypted; access tokens, which last about an hour, are not, so keep the data folder and backups private. Tokens are automatically refreshed when expired. If a refresh token expires, the connection re-authenticates automatically instead of requiring a manual reconnect.
 - **Access gate.** Only users who can read a designated canary Generic Inquiry can connect. The server checks GI-readability over OData during login (not role membership); users without access see an access denied page. Restrict the GI however you like — a marker `MCP Access` role is the recommended way. The GI name is configurable via `ACUMATICA_CANARY_GI`.
-- **Consent interstitial.** After passing the access check, users must acknowledge that their data will be processed by an external AI model before the MCP session activates.
+- **Consent interstitial.** After passing the access check, users see which app and host will receive the access, and must acknowledge that their data will be processed by an external AI model before the MCP session activates.
+- **Allowed clients.** `ALLOWED_REDIRECT_HOSTS` limits which hosts can receive a login, so nobody can trick a user into connecting an unknown app.
 - **Sensitive field redaction.** Tool responses are automatically scanned for sensitive field names (SSN, bank accounts, salary, credit card, etc.) and matched values are replaced with `[REDACTED]`. Patterns are configurable via `REDACT_PATTERNS` and `REDACT_SKIP` environment variables.
 - **Role-based access.** The user's Acumatica role determines which records they can read. If a user doesn't have access to a record in Acumatica, they won't be able to access it through the MCP server either.
 - **Read-only by default.** The one write tool (Customer create/update) is disabled and hidden until an administrator enables it.

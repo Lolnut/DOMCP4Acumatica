@@ -313,7 +313,9 @@ export async function handleDescribeInquiry(
       : { ...response, note: "No field list: OData $metadata has no entity type matching this inquiry's name." };
   }
 
-  const cacheKey = `gi_schema:${args.inquiryName}`;
+  // Per user: the cached sample is a live row, and only Acumatica can say who
+  // may see it. The username is encoded so that names can't run together.
+  const cacheKey = `gi_schema:${args.inquiryName}:${encodeURIComponent(acumaticaUsername)}`;
 
   // Check the cache first (cache holds the raw inference; curated overlay is
   // applied at response time so registry edits take effect without a recache).

@@ -83,10 +83,10 @@ One SQLite table of keys and values with optional expiry (`src/platform/sqlite-s
 | Per-user Acumatica OAuth tokens (refresh token encrypted) | `user_token:{username}` | 30 days from last refresh |
 | Temporary OAuth state during login flow | `acumatica_state:{state}` | 10 minutes |
 | Pending consent data during login flow (encrypted) | `consent:{id}` | 5 minutes |
-| Cached metadata (entity schemas, GI lists) | `cache:{key}` | 1–24 hours |
+| Cached metadata (entity schemas, GI lists) | `cache:{key}` (inquiry samples and `$metadata` are per user) | 1–24 hours |
 | Settings changed in the admin console | `config:{key}` | None |
 | Admin sessions and failed logins | `admin_session:{id}`, `admin_login_fail:{ip}` | 24 hours / 15 minutes |
-| MCP clients, grants and tokens, kept by `@cloudflare/workers-oauth-provider` | `client:`, `grant:`, `token:` | Managed by library |
+| MCP clients, grants and tokens, kept by `@cloudflare/workers-oauth-provider` | `client:`, `grant:`, `token:` | Managed by library; a client nobody logs in with expires after 7 days |
 
 ---
 
@@ -195,6 +195,7 @@ If the canary GI query returns 404 or a 5xx error (rather than 200 or 403), the 
 
 Users who pass the access gate are shown a consent page before the MCP session activates. The page explains that:
 
+- Which host, and which app by its own unverified name, will receive the access
 - Acumatica data will be sent to an external AI model for processing
 - All data access is logged for audit purposes
 - Sensitive fields are automatically redacted
@@ -246,7 +247,7 @@ All tool invocations and security events are logged as structured JSON, both to 
 | `field_redaction` | When sensitive fields are redacted from a response | tool, username, redactedFields, redactedCount |
 | `rate_limit_hit` | When a per-user rate limit rejects a request | tool, username, limit, limitValue, retryAfterSeconds, waitedMs |
 | `tool_error` | When a tool call fails | tool, error |
-| `admin_action` | Privileged admin-console actions | action |
+| `admin_action` | Admin logins (also failed), setting changes, session revocation, authenticated checks | action, ip, setting, oldValue, newValue |
 | `write_mutation` | Every write attempt, including dry-run previews | tool, username, entity, recordKey, fields, dryRun |
 
 ### Rate Limiting
@@ -286,6 +287,19 @@ Rather than a bare error string — which a model tends to answer by retrying in
 `retryAfterSeconds` is exact for the per-minute limit: bucket keys are per calendar minute, so the wait is the time to the next minute boundary and never exceeds 60 s.
 
 Every rejection is also logged as its own `rate_limit_hit` event (username, tool, which cap, its configured value, `retryAfterSeconds`, and `waitedMs` for concurrency) and kept in the audit log, so throttling is visible in the admin log viewer separately from genuine Acumatica failures — which is the data you need to tell "the caps are too tight" from "one client is looping."
+
+#### Limits on anonymous callers
+
+`src/app.ts` applies these before the OAuth library or any handler runs:
+
+| Limit | Value |
+|-------|-------|
+| Requests to the login endpoints, per address | 300 per minute |
+| Client registrations, per address | 60 per hour |
+| Request body | 16 KB, or 4 MB on `/mcp` |
+| Form fields | 50 |
+
+An IPv6 /64 network counts as one address. Login attempts that fail the state check go to the server output only, not to the audit log.
 
 ### Pagination Refusal Semantics
 

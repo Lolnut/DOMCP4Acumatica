@@ -23,6 +23,7 @@ export interface AppSettings {
   ACUMATICA_CLIENT_SECRET: string;
   COOKIE_ENCRYPTION_KEY: string;
   ADMIN_SECRET?: string;
+  ALLOWED_REDIRECT_HOSTS?: string;
   [name: string]: string | undefined;
 }
 
@@ -37,6 +38,7 @@ const REQUIRED = [
   "COOKIE_ENCRYPTION_KEY",
 ];
 const MIN_ADMIN_SECRET_LENGTH = 16;
+const MAX_RETENTION_DAYS = 36_500;
 
 export function loadConfig(env: Record<string, string | undefined>): ServerConfig {
   const problems: string[] = [];
@@ -73,6 +75,10 @@ export function loadConfig(env: Record<string, string | undefined>): ServerConfi
   const port = wholeNumber("PORT", env.PORT, 8080, problems);
   const auditRetentionDays = wholeNumber("AUDIT_LOG_RETENTION_DAYS", env.AUDIT_LOG_RETENTION_DAYS, 0, problems);
 
+  if (auditRetentionDays > MAX_RETENTION_DAYS) {
+    problems.push(`AUDIT_LOG_RETENTION_DAYS must be at most ${MAX_RETENTION_DAYS}. Use 0 to keep everything.`);
+  }
+
   if (problems.length > 0) {
     throw new ConfigError(`Invalid configuration:\n  - ${problems.join("\n  - ")}`);
   }
@@ -100,6 +106,7 @@ export function loadConfig(env: Record<string, string | undefined>): ServerConfi
       ACUMATICA_MAX_RECORDS: env.ACUMATICA_MAX_RECORDS || "1000",
       COOKIE_ENCRYPTION_KEY: env.COOKIE_ENCRYPTION_KEY!,
       ADMIN_SECRET: env.ADMIN_SECRET || undefined,
+      ALLOWED_REDIRECT_HOSTS: env.ALLOWED_REDIRECT_HOSTS || undefined,
     },
   };
 }

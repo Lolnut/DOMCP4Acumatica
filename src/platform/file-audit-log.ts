@@ -14,6 +14,9 @@ const NEWLINE = 10;
 export class FileAuditLog implements IAuditLog {
   private readonly dir: string;
 
+  writeFailed = false;
+  private lastFile?: string;
+
   constructor(dir: string) {
     this.dir = dir;
     mkdirSync(dir, { recursive: true });
@@ -27,8 +30,15 @@ export class FileAuditLog implements IAuditLog {
   append(entry: AuditEntry): void {
     try {
       const day = new Date().toISOString().slice(0, 10);
-      appendFileSync(join(this.dir, `${day}.ndjson`), JSON.stringify(entry) + "\n");
+      const file = join(this.dir, `${day}.ndjson`);
+      // A crash or full disk can leave half a line. End it, or this entry would
+      // be glued to it and lost as well. Readers skip empty lines.
+      const separator = file === this.lastFile && !this.writeFailed ? "" : "\n";
+      appendFileSync(file, separator + JSON.stringify(entry) + "\n");
+      this.lastFile = file;
+      this.writeFailed = false;
     } catch (err) {
+      this.writeFailed = true;
       console.error(
         JSON.stringify({
           level: "error",

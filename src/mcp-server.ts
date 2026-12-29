@@ -23,6 +23,7 @@ import { handleSearchDocs, handleGetDocSection } from "./tools/docs-tools";
 import { indexExists, INDEX_KEYS } from "./lib/index-store";
 import { AcumaticaApiError } from "./lib/acumatica-client";
 import { RateLimitError, rateLimitEnvelope } from "./lib/rate-limiter";
+import { track } from "./lib/in-flight";
 import { redactFields, redactParamsForLog } from "./lib/redact";
 import { logRedaction, logError, logRateLimit, logRecord } from "./lib/logger";
 import { getConfig, resolveRateLimits } from "./lib/config";
@@ -123,7 +124,8 @@ export class AcumaticaMcpServer {
               { payload: args.payload ?? "", confirm: args.confirm },
             ),
             spec.name,
-            args,
+            // Field names only: the write_mutation entry has the values, redacted by name.
+            { payloadFields: payloadFieldNames(args.payload), confirm: args.confirm },
           );
         }
       );
@@ -482,7 +484,11 @@ export class AcumaticaMcpServer {
    * Wraps a tool handler, catching known errors and returning
    * MCP-formatted text content.
    */
-  private async callTool(
+  private callTool(...args: Parameters<AcumaticaMcpServer["runTool"]>) {
+    return track(this.runTool(...args));
+  }
+
+  private async runTool(
     fn: () => Promise<unknown>,
     toolName?: string,
     params?: Record<string, unknown>,
@@ -615,5 +621,13 @@ export class AcumaticaMcpServer {
         content: [{ type: "text" as const, text: `Error: ${message}` }],
       };
     }
+  }
+}
+
+function payloadFieldNames(payload: string | undefined): string {
+  try {
+    return Object.keys(JSON.parse(payload ?? "") as object).slice(0, 50).join(",");
+  } catch {
+    return "(not valid JSON)";
   }
 }

@@ -161,8 +161,9 @@ Until at least one GI is tagged and the feeds are readable, the gate stays inact
   renames a live API field and will break existing queries.
 - **Caching / refresh.** The registry is cached (`cache:gi_registry`) with ~1-hour
   freshness and rebuilt lazily on the next request when stale. Force an immediate rebuild
-  with `acumatica_clear_cache` (no argument, or `target=gi`). If a build fails, the server
-  tries again after a minute.
+  with `acumatica_clear_cache` (no argument, or `target=gi`). If a build fails,
+  that user's next attempt waits a minute (15 if the feeds don't exist), and the last good
+  copy stays in use. Clearing the cache keeps that copy too.
 
 ## Parameterized GIs
 

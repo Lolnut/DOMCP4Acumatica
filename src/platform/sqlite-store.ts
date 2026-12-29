@@ -85,6 +85,12 @@ export class SqliteStore implements IKeyValueStore {
     return { keys, list_complete: false, cursor: keys[keys.length - 1].name };
   }
 
+  removeExpiry(key: string): void {
+    this.db
+      .prepare("UPDATE kv SET expires_at = NULL WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)")
+      .run(key, nowSeconds());
+  }
+
   purgeExpired(): number {
     return Number(this.db.prepare("DELETE FROM kv WHERE expires_at <= ?").run(nowSeconds()).changes);
   }
@@ -98,6 +104,9 @@ export class SqliteStore implements IKeyValueStore {
     this.db.close();
   }
 }
+
+/** How long a registered client is kept if nobody completes a login with it. */
+const UNUSED_CLIENT_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 /**
  * The part of the KV binding API that @cloudflare/workers-oauth-provider uses
@@ -118,7 +127,14 @@ export class OAuthKv {
   }
 
   put(key: string, value: string, options?: { expirationTtl?: number; expiration?: number }): Promise<void> {
-    return this.store.put(key, value, options);
+    // Anyone can register a client, so don't store unused ones for good.
+    const expiry = key.startsWith("client:") && !options ? { expirationTtl: UNUSED_CLIENT_TTL_SECONDS } : options;
+    return this.store.put(key, value, expiry);
+  }
+
+  /** Stop a client from expiring, once a user has logged in with it. */
+  keepClient(clientId: string): void {
+    this.store.removeExpiry(`client:${clientId}`);
   }
 
   delete(key: string): Promise<void> {

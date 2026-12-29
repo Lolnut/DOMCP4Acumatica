@@ -103,6 +103,8 @@ export interface GiAlignmentDiagnostic {
 
 /** The cached registry artifact. */
 export interface GiRegistry {
+  /** Set by a cache clear: still usable, but due for a rebuild. */
+  stale?: boolean;
   /** ISO timestamp the build stamped — drives the freshness/rebuild decision. */
   builtAt: string;
   /** Acumatica endpoint version built against (upgrade awareness). */

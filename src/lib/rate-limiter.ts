@@ -158,7 +158,7 @@ export function rateLimitEnvelope(error: RateLimitError): Record<string, unknown
  * can't both observe the same free slot and over-admit.
  */
 async function acquireSlot(
-  slots: Map<string, number>,
+  userKey: string,
   maxConcurrent: number,
   queueWaitMs: number
 ): Promise<{ id: string; waitedMs: number } | null> {
@@ -166,6 +166,13 @@ async function acquireSlot(
   const deadline = started + Math.max(0, queueWaitMs);
 
   for (;;) {
+    // Looked up on every pass: the map is dropped when the user's last call
+    // ends, and a waiter still holding the old one would be counted separately.
+    let slots = activeSlots.get(userKey);
+    if (!slots) {
+      slots = new Map();
+      activeSlots.set(userKey, slots);
+    }
     pruneStale(slots);
     if (slots.size < maxConcurrent) {
       const id = crypto.randomUUID();
@@ -202,13 +209,7 @@ export async function withRateLimit<T>(
   fn: () => Promise<T>,
   limits: RateLimitConfig = DEFAULT_RATE_LIMITS
 ): Promise<T> {
-  let slots = activeSlots.get(userKey);
-  if (!slots) {
-    slots = new Map();
-    activeSlots.set(userKey, slots);
-  }
-
-  const slot = await acquireSlot(slots, limits.maxConcurrent, limits.queueWaitMs);
+  const slot = await acquireSlot(userKey, limits.maxConcurrent, limits.queueWaitMs);
   if (!slot) {
     throw new RateLimitError(
       `Concurrent request limit reached (${limits.maxConcurrent}).`,
@@ -239,7 +240,8 @@ export async function withRateLimit<T>(
 
     return await fn();
   } finally {
-    slots.delete(slot.id);
-    if (slots.size === 0) activeSlots.delete(userKey);
+    const slots = activeSlots.get(userKey);
+    slots?.delete(slot.id);
+    if (slots?.size === 0) activeSlots.delete(userKey);
   }
 }

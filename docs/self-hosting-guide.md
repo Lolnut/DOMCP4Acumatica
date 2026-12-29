@@ -13,7 +13,7 @@ Claude ──HTTPS──▶ Caddy container (TLS) ──▶ app container ──
 ## Before you start
 
 - A Droplet with Docker Engine and the Compose plugin. 2 GB of RAM is a reasonable start; building the image needs more memory than running it.
-- A domain name whose DNS record points at the Droplet.
+- A domain name whose DNS A record points at the Droplet. Don't add an AAAA (IPv6) record: Docker can hide IPv6 callers behind one address, and they would then share one set of login limits.
 - The [Acumatica-side configuration](https://github.com/Lolnut/DOMCP4Acumatica#acumatica-side-configuration): a Connected Application with the redirect URI `https://<your domain>/callback`, and the `MCPAccess` inquiry.
 - Network access from the Droplet to Acumatica. If Acumatica restricts IP addresses, allow the Droplet's address.
 
@@ -55,7 +55,9 @@ Open `https://<your domain>/docs/admin/preflight`, sign in with `ADMIN_SECRET`, 
 
 `.env` holds the settings and secrets; [`.env.example`](https://github.com/Lolnut/DOMCP4Acumatica/blob/main/.env.example) describes each one. After changing it, run `docker compose up -d` (`restart` does not reload it). The server checks its settings at startup and prints every problem it finds.
 
-Keep values in single quotes, so that a `$` is not expanded.
+Keep values in single quotes, so that a `$` is not expanded. Inside them, write `'` as `\'`, and don't end a value with a backslash.
+
+`ALLOWED_REDIRECT_HOSTS` lists the hosts that may receive a login. The example file allows Claude only. Add a host before connecting another web client, such as `chatgpt.com` or `teams.microsoft.com`.
 
 Redaction patterns, record and rate limits, and the write switch can also be changed at `/docs/admin/settings`. Those values override `.env` and apply to the next request.
 
@@ -107,7 +109,7 @@ Expect a few seconds of downtime. Logins survive the restart.
 
 ## Logs
 
-- **Audit log:** `data/logs/YYYY-MM-DD.ndjson` (UTC dates), searchable at `/docs/admin/logs`. It is kept forever unless you set `AUDIT_LOG_RETENTION_DAYS`.
+- **Audit log:** `data/logs/YYYY-MM-DD.ndjson` (UTC dates), searchable at `/docs/admin/logs`. It is kept forever unless you set `AUDIT_LOG_RETENTION_DAYS`. If it can't be written, for example because the disk is full, `/health` returns 503. Point an uptime monitor at `https://<your domain>/health`.
 - **Server output:** `docker compose logs -f app`. Docker keeps the last 50 MB.
 
 ## Running a second instance
@@ -122,6 +124,8 @@ To serve another Acumatica instance, such as a sandbox, use a separate Droplet w
 | `EACCES` or `unable to open database file` | The data folder isn't owned by uid 1000: `sudo chown -R 1000:1000 data` |
 | Certificate errors | DNS doesn't point at the Droplet yet, or port 80 or 443 is blocked. See `docker compose logs proxy` |
 | `Unknown host` (421) | The browser used a name other than `PUBLIC_HOST` |
+| "does not allow sign-ins that return to" (403) | Add that host to `ALLOWED_REDIRECT_HOSTS`, then `docker compose up -d` |
+| "Too many requests" (429) while logging in | More than 300 login requests in a minute came from one address |
 | Acumatica reports an invalid redirect URI | The Connected Application needs exactly `https://<PUBLIC_HOST>/callback` |
 | Schema or documentation tools missing | Index files are missing or unreadable in `data/index`. Restart the app, then reconnect the client |
 

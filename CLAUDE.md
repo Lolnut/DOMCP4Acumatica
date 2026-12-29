@@ -67,6 +67,9 @@ Tools and `src/lib/` use `AppEnv` (`src/types/acumatica.ts`), never `Env`. Inter
 **Long-running process**
 - Module-level state lives until a restart. Give caches an expiry (see `gi-registry-build.ts`).
 - Trust only `CLIENT_IP_HEADER` for the client address; `app.ts` sets it.
+- Anything cached from a user's Acumatica call must be keyed by username, unless it is only metadata.
+- Work that must survive a restart (tool calls, token refreshes) is wrapped in `track()` from `src/lib/in-flight.ts`.
+- All users share one thread. Bound the size of anything parsed from an anonymous request; limits are in `src/app.ts`.
 - Audit events go through `src/lib/logger.ts`, which also writes them to disk. Plain `console.log` is not kept.
 
 **Tests**

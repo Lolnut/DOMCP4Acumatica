@@ -149,7 +149,6 @@ registry** (`cache:gi_registry`) are cached (24 h / 1 h / ~1 h freshness). After
 upgrade these can be stale (renamed fields, new GIs, changed `$metadata` types).
 
 - Run the `acumatica_clear_cache` tool with no argument (clears everything), **or**
-- Admin console → clear cache, **or**
 - Targeted: `target=schema:<Entity>` / `target=gi`.
 
 The GI registry (gate list + curated descriptions + `$metadata`-declared field types) is built
@@ -273,7 +272,7 @@ entity is queried often enough to deserve a first-class, well-described tool. Ex
 entities (from a customization or a custom Web Service Endpoint) are added the exact same way.
 
 A getter is a data entry in `GETTER_TOOLS` (`src/tools/getter-registry.ts`) — no handler file,
-no `server.tool(...)` block. `src/index.ts` loops the registry and wires each entry through the
+no `server.tool(...)` block. `src/mcp-server.ts` loops the registry and wires each entry through the
 shared `runGetter()` handler. To add one:
 
 1. **Confirm the entity name and its key fields.** Run `acumatica_describe_entity` (or

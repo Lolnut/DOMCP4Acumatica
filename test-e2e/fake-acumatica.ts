@@ -17,15 +17,18 @@ export async function startFakeAcumatica() {
     refreshCount: 0,
     redirectUris: [] as string[],
     puts: [] as unknown[],
+    /** How long a token refresh takes. */
+    refreshDelayMs: 50,
   };
   const liveRefreshTokens = new Set<string>();
-  const liveAccessTokens = new Set<string>();
+  /** Access token → user. */
+  const liveAccessTokens = new Map<string, string>();
   let issued = 0;
 
   const issue = (expires_in: number) => {
     issued++;
     liveRefreshTokens.add(`refresh-${issued}`);
-    liveAccessTokens.add(`access-${issued}`);
+    liveAccessTokens.set(`access-${issued}`, state.username);
     return { access_token: `access-${issued}`, refresh_token: `refresh-${issued}`, expires_in };
   };
 
@@ -47,20 +50,31 @@ export async function startFakeAcumatica() {
       }
       if (form.get("grant_type") === "refresh_token") {
         state.refreshCount++;
-        await new Promise((r) => setTimeout(r, 50));
+        await new Promise((r) => setTimeout(r, state.refreshDelayMs));
         if (!liveRefreshTokens.delete(form.get("refresh_token")!)) return send(400, { error: "invalid_grant" });
         return send(200, issue(3600));
       }
       return send(400, { error: "unsupported_grant_type" });
     }
 
-    if (!liveAccessTokens.has((req.headers.authorization ?? "").replace("Bearer ", ""))) return send(401);
+    const user = liveAccessTokens.get((req.headers.authorization ?? "").replace("Bearer ", ""));
+    if (!user) return send(401);
 
     if (url.pathname === "/identity/connect/userinfo") {
       if (state.userinfoStatus !== 200) return send(state.userinfoStatus);
       return send(200, { preferred_username: state.username, name: `${state.username} <b>` });
     }
     if (url.pathname === "/t/Test/api/odata/gi/MCPAccess") return send(state.canaryStatus, { value: [] });
+    if (url.pathname === "/t/Test/api/odata/gi/$metadata") {
+      res.writeHead(200, { "Content-Type": "application/xml" });
+      return res.end(
+        '<edmx:Edmx><EntityType Name="Payroll"><Property Name="Pay" Type="Edm.Decimal"/></EntityType></edmx:Edmx>'
+      );
+    }
+    // Only alice's role can read this inquiry.
+    if (url.pathname === "/t/Test/api/odata/gi/Payroll") {
+      return user === "alice" ? send(200, { value: [{ Person: "Jane Doe", Pay: 98765.43 }] }) : send(403);
+    }
     if (url.pathname.startsWith("/entity/Default/25.200.001/Customer")) {
       if (req.method === "PUT") state.puts.push(JSON.parse(body));
       return send(200, {

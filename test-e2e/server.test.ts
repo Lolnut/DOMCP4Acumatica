@@ -36,7 +36,7 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-async function startServer(): Promise<void> {
+async function startServer(settings: Record<string, string> = {}): Promise<void> {
   child = spawn(process.execPath, ["dist/server.mjs"], {
     env: {
       PATH: process.env.PATH,
@@ -51,6 +51,7 @@ async function startServer(): Promise<void> {
       ACUMATICA_CLIENT_SECRET: "client-secret",
       COOKIE_ENCRYPTION_KEY: "ab".repeat(32),
       ADMIN_SECRET,
+      ...settings,
     },
   });
   child.stdout!.on("data", (d) => (output += d));
@@ -87,11 +88,11 @@ after(async () => {
 
 const noFollow = (url: string, init: RequestInit = {}) => fetch(url, { ...init, redirect: "manual" });
 
-async function register(): Promise<string> {
+async function register(overrides: Record<string, unknown> = {}): Promise<string> {
   const response = await fetch(`${base}/register`, {
     method: "POST",
     headers: JSON_TYPE,
-    body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none" }),
+    body: JSON.stringify({ redirect_uris: [REDIRECT], token_endpoint_auth_method: "none", ...overrides }),
   });
   assert.equal(response.status, 201);
   return ((await response.json()) as { client_id: string }).client_id;
@@ -110,8 +111,10 @@ function authorizeUrl(clientId: string, challenge = "x"): string {
 }
 
 /** Up to the point where Acumatica sends the browser back. */
-async function startLogin(clientId: string, challenge?: string) {
-  const response = await noFollow(authorizeUrl(clientId, challenge));
+async function startLogin(clientId: string, challenge?: string, redirectUri = REDIRECT) {
+  const url = new URL(authorizeUrl(clientId, challenge));
+  url.searchParams.set("redirect_uri", redirectUri);
+  const response = await noFollow(url.href);
   assert.equal(response.status, 302, await response.text());
   const location = new URL(response.headers.get("location")!);
   return {
@@ -173,6 +176,13 @@ const callTool = async (accessToken: string, name: string, args: unknown): Promi
   (await mcpResult(await mcp(accessToken, "tools/call", { name, arguments: args }))).content
     .map((c: { text: string }) => c.text)
     .join("\n");
+
+function auditLines(): any[] {
+  const dir = join(dataDir, "logs");
+  return readdirSync(dir).sort().flatMap((name) =>
+    readFileSync(join(dir, name), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+  );
+}
 
 async function adminLogin(secret: string, ip: string) {
   return noFollow(`${base}/docs/admin/login`, {
@@ -355,6 +365,107 @@ test("write tools: hidden until enabled, preview first, then write", async () =>
   await save(headers, "false");
 });
 
+test("a write's field values are not in the audit log under tool_invocation", async () => {
+  const { accessToken } = await logIn();
+  const headers = await adminSession();
+  const save = (value: string) =>
+    fetch(`${base}/docs/admin/settings/api`, {
+      method: "POST",
+      headers: { ...headers, ...JSON_TYPE },
+      body: JSON.stringify({ key: "writes_enabled", value }),
+    });
+  await save("true");
+  await callTool(accessToken, "acumatica_create_or_update_customer", {
+    payload: JSON.stringify({ CustomerName: "Quiet Co" }),
+  });
+  await save("false");
+  const invocation = auditLines().filter((e) => e.type === "tool_invocation").at(-1)!;
+  assert.deepEqual(invocation.params, { payloadFields: "CustomerName" });
+});
+
+test("a cached inquiry sample is never shown to a user Acumatica refuses", async () => {
+  const alice = await logIn();
+  assert.match(await callTool(alice.accessToken, "acumatica_describe_inquiry", { inquiryName: "Payroll" }), /98765/);
+  acumatica.state.username = "bob";
+  const bob = await logIn();
+  acumatica.state.username = "alice";
+  const answer = await callTool(bob.accessToken, "acumatica_describe_inquiry", { inquiryName: "Payroll" });
+  assert.doesNotMatch(answer, /98765|Jane/);
+  assert.match(answer, /403/);
+
+  const cleared = await callTool(bob.accessToken, "acumatica_clear_cache", { target: "gi_schema:Payroll" });
+  assert.match(cleared, /gi_schema:Payroll/);
+  const db = new DatabaseSync(join(dataDir, "app.db"), { readOnly: true });
+  assert.equal(db.prepare("SELECT count(*) AS n FROM kv WHERE key LIKE 'cache:gi_schema:%'").get()!.n, 0);
+  db.close();
+});
+
+test("the consent page names who gets access and can't be framed", async () => {
+  const redirect = "https://attacker.example/cb";
+  const clientId = await register({ redirect_uris: [redirect], client_name: "<b>Claude</b>" });
+  const { callback, cookie } = await startLogin(clientId, undefined, redirect);
+  const toConsent = await noFollow(callback, { headers: { cookie } });
+  const page = await fetch(new URL(toConsent.headers.get("location")!, base));
+  assert.match(page.headers.get("content-security-policy")!, /frame-ancestors 'none'/);
+  const html = await page.text();
+  assert.match(html, /attacker\.example/);
+  assert.match(html, /&lt;b&gt;Claude&lt;\/b&gt;/);
+});
+
+test("ALLOWED_REDIRECT_HOSTS limits where logins can return to", async () => {
+  await stopServer();
+  await startServer({ ALLOWED_REDIRECT_HOSTS: "claude.ai" });
+  const status = async (redirect: string) => {
+    const url = new URL(authorizeUrl(await register({ redirect_uris: [redirect] })));
+    url.searchParams.set("redirect_uri", redirect);
+    return (await noFollow(url.href)).status;
+  };
+  assert.equal(await status("https://attacker.example/cb"), 403);
+  assert.equal(await status("https://claude.ai.attacker.example/cb"), 403);
+  assert.equal(await status("https://claude.ai/api/mcp/auth_callback"), 302);
+  assert.equal(await status(REDIRECT), 302);
+  await stopServer();
+  await startServer();
+});
+
+test("registered clients expire unless someone logs in with them", async () => {
+  const unused = await register();
+  const { clientId: used } = await logIn();
+  const db = new DatabaseSync(join(dataDir, "app.db"), { readOnly: true });
+  const expiry = (id: string) => db.prepare("SELECT expires_at FROM kv WHERE key = ?").get(`client:${id}`)!.expires_at;
+  assert.ok((expiry(unused) as number) > Date.now() / 1000);
+  assert.equal(expiry(used), null);
+  db.close();
+});
+
+// Windows ends a process on SIGTERM without telling it, so there is nothing to test there.
+test("shutdown saves a token refresh whose client has gone away", { skip: process.platform === "win32" }, async () => {
+  acumatica.state.loginTokenSeconds = 1;
+  const { accessToken } = await logIn();
+  acumatica.state.loginTokenSeconds = 3600;
+  acumatica.state.refreshDelayMs = 1500;
+  const before = acumatica.state.refreshCount;
+  const client = new AbortController();
+  const call = fetch(`${base}/mcp`, {
+    method: "POST",
+    signal: client.signal,
+    headers: { ...JSON_TYPE, Accept: "application/json, text/event-stream", Authorization: `Bearer ${accessToken}` },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "acumatica_get_customer", arguments: { customerID: "C001" } },
+    }),
+  }).then((r) => r.text()).catch(() => {});
+  while (acumatica.state.refreshCount === before) await new Promise((r) => setTimeout(r, 20));
+  client.abort();
+  await call;
+  await stopServer();
+  acumatica.state.refreshDelayMs = 50;
+  await startServer();
+  assert.match(await callTool(accessToken, "acumatica_get_customer", { customerID: "C001" }), /Acme/);
+});
+
 // ── HTTP edge ────────────────────────────────────────────────────
 
 test("requests for another host are refused", async () => {
@@ -369,9 +480,65 @@ test("requests for another host are refused", async () => {
   assert.equal(status, 421);
 });
 
-test("an oversized body is refused", async () => {
-  const response = await fetch(`${base}/register`, { method: "POST", body: "x".repeat(5 * 1024 * 1024) });
-  assert.equal(response.status, 413);
+test("a path starting with // can't change the host or skip the registration limit", async () => {
+  const raw = (method: string, path: string) =>
+    new Promise<number>((resolve, reject) => {
+      httpRequest({ port, host: "localhost", method, path, headers: { ...JSON_TYPE } }, (res) => {
+        res.resume();
+        resolve(res.statusCode!);
+      }).on("error", reject).end(method === "POST" ? JSON.stringify({ redirect_uris: [REDIRECT] }) : undefined);
+    });
+  assert.equal(await raw("GET", "//evil.example/.well-known/oauth-authorization-server"), 404);
+  assert.equal(await raw("POST", "//localhost/register"), 404);
+  assert.equal(await raw("GET", "//"), 404);
+});
+
+test("oversized bodies are refused, with or without a declared length", async () => {
+  const chunked = () =>
+    new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < 20; i++) controller.enqueue(new Uint8Array(1024));
+        controller.close();
+      },
+    });
+  assert.equal((await fetch(`${base}/register`, { method: "POST", body: "x".repeat(20 * 1024) })).status, 413);
+  assert.equal(
+    (await fetch(`${base}/token`, { method: "POST", body: chunked(), duplex: "half" } as RequestInit)).status,
+    413
+  );
+});
+
+test("a form with thousands of fields can't stall the server", async () => {
+  const started = Date.now();
+  const response = await fetch(`${base}/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: "a&".repeat(8000),
+  });
+  assert.equal(response.status, 400);
+  assert.ok(Date.now() - started < 500);
+});
+
+test("login endpoints are limited per address", async () => {
+  const statuses: number[] = [];
+  for (let i = 0; i < 610; i++) {
+    // Addresses in one IPv6 /64 count as one caller.
+    const headers = { "X-Forwarded-For": `2001:db8:1:2::${i.toString(16)}` };
+    const response = await fetch(`${base}/callback?code=x&state=y`, { headers });
+    await response.text();
+    statuses.push(response.status);
+    if (response.status === 429) break;
+  }
+  // The window can roll over once while this runs.
+  assert.equal(statuses.at(-1), 429);
+  assert.ok(statuses.length > 300);
+  assert.equal(auditLines().some((e) => e.eventType === "callback_state_mismatch"), false);
+});
+
+test("a client ID can't fake a line in the server output", async () => {
+  await fetch(`${base}/authorize?client_id=${encodeURIComponent('x\n{"type":"forged"}')}`);
+  assert.match(output, /authorize_parse_failed/);
+  assert.doesNotMatch(output, /^\{"type":"forged"\}/m);
 });
 
 test("client registration is limited per address, using only the proxy's address", async () => {
@@ -427,6 +594,16 @@ test("the admin console needs a login and shows the audit trail", async () => {
   }
   const everything = await logs("pageSize=200");
   assert.doesNotMatch(JSON.stringify(everything), /123-45-6789|access-\d|refresh-\d/);
+
+  const actions = (await logs("type=admin_action&pageSize=200")).logs;
+  assert.ok(actions.some((e: any) => e.action === "login_failed" && e.ip === "203.0.113.7"));
+  assert.ok(actions.some((e: any) => e.action === "login"));
+  assert.ok(actions.some((e: any) => e.action === "setting_changed" && e.setting === "writes_enabled" && e.newValue === "true"));
+
+  const today = new Date().toISOString().slice(0, 10);
+  const longRange = await logs(`startDate=2020-01-01&endDate=${today}`);
+  assert.ok(longRange.logs.length > 0);
+  assert.match(longRange.note, /last 31 days/);
 
   const first = await logs("pageSize=1&page=0");
   const second = await logs("pageSize=1&page=1");

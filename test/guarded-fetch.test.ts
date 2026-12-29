@@ -3,7 +3,10 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import type { LookupAddress } from "node:dns";
-import { guardedFetch, isPublicAddress, publicOnlyLookup } from "../src/platform/guarded-fetch.ts";
+import { createServer, request } from "node:http";
+import type { RequestListener } from "node:http";
+import type { AddressInfo } from "node:net";
+import { guardedFetch, isPublicAddress, readDocument, publicOnlyLookup } from "../src/platform/guarded-fetch.ts";
 
 test("private, local, reserved and IPv4-embedding addresses are not public", () => {
   for (const address of [
@@ -50,4 +53,42 @@ test("guardedFetch refuses unsafe URLs before connecting", async () => {
   ]) {
     await assert.rejects(guardedFetch(url), /Refusing/, url);
   }
+});
+
+/** Runs readDocument against a local server, then checks that no connection is left open. */
+async function readFrom(listener: RequestListener, timeoutMs = 5000): Promise<Response> {
+  const server = createServer(listener);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  try {
+    return await readDocument((onResponse) => request({ port, host: "127.0.0.1", agent: false }, onResponse), undefined, timeoutMs);
+  } finally {
+    // Fails the test by timing out if the client side is still connected.
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test("a normal document is returned", { timeout: 5000 }, async () => {
+  const response = await readFrom((_req, res) => res.end('{"a":1}'));
+  assert.deepEqual(await response.json(), { a: 1 });
+  assert.equal((await readFrom((_req, res) => res.writeHead(404).end("no"))).status, 404);
+});
+
+test("replies that stall, never end, redirect or switch protocol are cut off", { timeout: 5000 }, async () => {
+  await assert.rejects(readFrom((_req, res) => void res.writeHead(200).write("{"), 100), /timeout/);
+  await assert.rejects(readFrom(() => {}, 100), /timeout/);
+  await assert.rejects(
+    readFrom((_req, res) => {
+      res.writeHead(404);
+      const timer = setInterval(() => res.write("x".repeat(1024)), 1);
+      res.on("close", () => clearInterval(timer));
+    }),
+    /too large/
+  );
+  await assert.rejects(readFrom((_req, res) => res.writeHead(302, { Location: "http://127.0.0.1/" }).end()), /302/);
+  await assert.rejects(
+    readFrom((req) => void req.socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n")),
+    /upgrade/
+  );
+  await assert.rejects(readFrom((req) => void req.socket.destroy()));
 });

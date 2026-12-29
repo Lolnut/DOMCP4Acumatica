@@ -44,6 +44,29 @@ test("audit log: filters, stops at the limit, and skips a damaged line", () =>
     assert.deepEqual(entries, [{ n: 8 }, { n: 6 }]);
   }));
 
+test("audit log: an entry after a half-written line is kept, also right after a restart", () =>
+  withDir(async (dir) => {
+    const today = new Date().toISOString().slice(0, 10);
+    new FileAuditLog(dir).append({ n: 1 });
+    appendFileSync(join(dir, `${today}.ndjson`), '{"n": 2');
+    const log = new FileAuditLog(dir);
+    log.append({ n: 3 });
+    log.append({ n: 4 });
+    assert.deepEqual((await log.query({ dates: [today], ...all })).entries, [{ n: 4 }, { n: 3 }, { n: 1 }]);
+  }));
+
+test("audit log: reports failed writes until one succeeds", (t) =>
+  withDir(async (dir) => {
+    t.mock.method(console, "error", () => {});
+    const log = new FileAuditLog(join(dir, "logs"));
+    rmSync(join(dir, "logs"), { recursive: true });
+    log.append({ n: 1 });
+    assert.equal(log.writeFailed, true);
+    mkdirSync(join(dir, "logs"));
+    log.append({ n: 2 });
+    assert.equal(log.writeFailed, false);
+  }));
+
 test("audit log: ignores dates that are not dates", () =>
   withDir(async (dir) => {
     writeFileSync(join(dir, "secret.ndjson"), '{"n":1}\n');

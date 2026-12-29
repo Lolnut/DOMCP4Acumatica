@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 // Covers the configurable rate limits and the limit-reached behavior:
@@ -299,4 +300,21 @@ test("envelope: concurrency rejection is labelled as such", () => {
   assert.equal(env.limitValue, 3);
   assert.match(String(env.cause), /simultaneous Acumatica requests/);
   assert.match(String(env.actionRequired), /concurrency\s+cap/);
+});
+
+test("a queued request and a new one can't both take the slot that frees up", async () => {
+  const { store } = makeStore();
+  let running = 0;
+  let peak = 0;
+  const work = async () => {
+    peak = Math.max(peak, ++running);
+    await new Promise((r) => setTimeout(r, 120));
+    running--;
+  };
+  const cap = limits({ maxConcurrent: 1, queueWaitMs: 2000 });
+  const first = withRateLimit(store, "queue-race", work, cap);
+  const queued = withRateLimit(store, "queue-race", work, cap);
+  await first;
+  await Promise.all([queued, withRateLimit(store, "queue-race", work, cap)]);
+  assert.equal(peak, 1);
 });

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { serve } from "@hono/node-server";
 import { createApp } from "./app";
 import { pickAcumaticaTargetEnv } from "./lib/acumatica-target";
+import { track, whenIdle } from "./lib/in-flight";
 import { setAuditSink } from "./lib/logger";
 import { FileAuditLog } from "./platform/file-audit-log";
 import { FileBlobStore } from "./platform/file-blob-store";
@@ -14,8 +15,9 @@ import { SqliteStore } from "./platform/sqlite-store";
 import { ConfigError, loadConfig, type ServerConfig } from "./server-config";
 
 const CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
-/** Shorter than stop_grace_period in compose.yaml. */
-const SHUTDOWN_TIMEOUT_MS = 20_000;
+/** Both shorter than stop_grace_period in compose.yaml. */
+const CLOSE_CONNECTIONS_AFTER_MS = 20_000;
+const GIVE_UP_AFTER_MS = 25_000;
 
 let config: ServerConfig;
 try {
@@ -68,7 +70,7 @@ const server = serve(
     port: config.port,
     fetch: async (request, { incoming }) => {
       try {
-        return await app(request, (incoming as IncomingMessage).socket.remoteAddress);
+        return await track(app(request, (incoming as IncomingMessage).socket.remoteAddress));
       } catch (err) {
         console.error("Unhandled error:", err);
         return new Response("Internal server error", { status: 500 });
@@ -84,9 +86,13 @@ function shutDown(signal: string): void {
   stopping = true;
   console.log(`${signal} received, finishing open requests`);
   clearInterval(cleanupTimer);
-  const force = setTimeout(() => server.closeAllConnections(), SHUTDOWN_TIMEOUT_MS);
-  server.close(() => {
-    clearTimeout(force);
+  setTimeout(() => server.closeAllConnections(), CLOSE_CONNECTIONS_AFTER_MS);
+  setTimeout(() => {
+    console.error("Stopping with work still running");
+    process.exit(1);
+  }, GIVE_UP_AFTER_MS);
+  server.close(async () => {
+    await whenIdle();
     store.close();
     process.exit(0);
   });

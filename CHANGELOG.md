@@ -11,13 +11,25 @@ prefix tracks the targeted Acumatica release, 2025 R2).
 - **`/mcp` is stateless.** Each request gets its own server object. The old `/sse` endpoint is gone.
 - Admin-console settings apply to the next request instead of the next session.
 - The GI registry is rebuilt when it goes stale, and one minute after a failed build, for as long as the process runs.
+- Clearing the cache marks the GI registry for rebuild but keeps the last good copy, so one user without feed access can't switch the gate off for others.
+- On shutdown the server waits for running tool calls, even if their client has disconnected.
+- `/health` returns 503 when the audit log can't be written.
 - Node.js 24 is required for development. `npm run test:e2e` runs the built server against a fake Acumatica.
+
+### Fixed
+- The per-user limit on simultaneous calls could be exceeded, up to double, when a queued call and a new one arrived together.
+- The log viewer keeps the newest 31 days of a longer range instead of the oldest, and says when results are incomplete.
 
 ### Security
 - **Users that Acumatica can't identify no longer share a token.** If both identity lookups returned an error status, the user was stored as `unknown`, so a second such user replaced the first one's Acumatica token and both then acted as the second. Each now gets a unique name.
 - Client metadata URLs are fetched only over HTTPS and only from public IP addresses, without following redirects. Cloudflare used to enforce this.
 - The admin login lockout uses the address reported by our own proxy; client-supplied address headers are ignored.
-- Requests for a host other than `PUBLIC_URL`, bodies over 4 MB, and more than 60 client registrations an hour from one address are refused.
+- Requests for a host other than `PUBLIC_URL` are refused. Limits now apply to body size (16 KB, or 4 MB on `/mcp`), form fields (50), login requests (300 a minute per address) and client registrations (60 an hour per address). Without them, one small anonymous form could stall the server.
+- **`acumatica_describe_inquiry` no longer shows one user's data to another.** The cached sample row was shared by all users for an hour, so a user could see a row from an inquiry Acumatica refuses them. The cache is now per user.
+- **The consent page says who gets access:** the receiving host and the app's own, unverified name. New setting `ALLOWED_REDIRECT_HOSTS` limits which hosts can receive a login.
+- Registered clients that nobody logs in with are deleted after 7 days.
+- Admin logins, failed logins, setting changes and session revocations are in the audit log. Write payloads appear there only with sensitive fields redacted.
+- Inquiry names and saved settings are escaped on the admin pages.
 - Pending logins, which hold a refresh token, are encrypted in the database.
 - Acumatica request parameters are scrubbed of SSN- and card-shaped values in `acumatica_http_call` log entries, as they already were in `tool_invocation`.
 

@@ -40,6 +40,7 @@ test("unsafe or malformed values are refused", () => {
   rejects({ COOKIE_ENCRYPTION_KEY: "zz".repeat(32) }, /64 hexadecimal/);
   rejects({ ADMIN_SECRET: "password" }, /ADMIN_SECRET/);
   rejects({ AUDIT_LOG_RETENTION_DAYS: "-1" }, /AUDIT_LOG_RETENTION_DAYS/);
+  rejects({ AUDIT_LOG_RETENTION_DAYS: "999999999" }, /AUDIT_LOG_RETENTION_DAYS/);
   assert.equal(loadConfig({ ...valid, PUBLIC_URL: "http://localhost:8080" }).publicUrl.port, "8080");
 });
 

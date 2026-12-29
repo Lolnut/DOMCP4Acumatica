@@ -20,6 +20,8 @@ export interface AuditQueryResult {
 
 /** Durable audit trail behind the admin console's log viewer. */
 export interface IAuditLog {
+  /** Whether the last append failed, for example because the disk is full. */
+  readonly writeFailed: boolean;
   append(entry: AuditEntry): void;
   query(query: AuditQuery): Promise<AuditQueryResult>;
 }

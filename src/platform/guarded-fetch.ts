@@ -2,10 +2,10 @@
 
 import { lookup as dnsLookup } from "node:dns";
 import type { LookupAddress } from "node:dns";
+import type { ClientRequest, IncomingMessage } from "node:http";
 import { request } from "node:https";
 import { BlockList, isIP } from "node:net";
 import type { LookupFunction } from "node:net";
-import { Readable } from "node:stream";
 
 /**
  * fetch() for URLs chosen by someone else.
@@ -17,6 +17,15 @@ import { Readable } from "node:stream";
  * only, and no redirects. The address check happens inside the connection's
  * own DNS lookup, so the address checked is the address used.
  */
+
+const FETCH_TIMEOUT_MS = 10_000;
+/** Just over the OAuth library's own 5 KB limit. */
+const MAX_DOCUMENT_BYTES = 6 * 1024;
+
+/** The library asks again at every step of a login and every token refresh. */
+const CACHE_MS = 5 * 60_000;
+const CACHE_MAX_ENTRIES = 100;
+const cache = new Map<string, { expires: number; body: string; headers: Array<[string, string]> }>();
 
 const blockedV4 = new BlockList();
 for (const [network, prefix] of [
@@ -95,35 +104,80 @@ export async function guardedFetch(
     throw new Error(`Refusing to connect to ${host}: not a public address`);
   }
 
+  const cached = cache.get(url.href);
+  if (cached && cached.expires > Date.now()) return new Response(cached.body, { headers: cached.headers });
+  cache.delete(url.href);
+
+  const response = await readDocument(
+    (onResponse) =>
+      request(
+        url,
+        { method: "GET", headers: Object.fromEntries(new Headers(init.headers)), lookup: publicOnlyLookup(), agent: false },
+        onResponse
+      ),
+    init.signal
+  );
+  if (response.ok) {
+    if (cache.size >= CACHE_MAX_ENTRIES) cache.delete(cache.keys().next().value!);
+    cache.set(url.href, {
+      expires: Date.now() + CACHE_MS,
+      body: await response.clone().text(),
+      headers: [...response.headers],
+    });
+  }
+  return response;
+}
+
+/**
+ * Send a request and read the whole reply before returning it. The OAuth
+ * library stops its own timer once headers arrive and doesn't cancel replies it
+ * rejects, so a hostile site could otherwise hold connections open for good.
+ */
+export function readDocument(
+  send: (onResponse: (res: IncomingMessage) => void) => ClientRequest,
+  signal?: AbortSignal,
+  timeoutMs = FETCH_TIMEOUT_MS
+): Promise<Response> {
   return new Promise((resolve, reject) => {
-    const req = request(
-      url,
-      {
-        method: "GET",
-        headers: Object.fromEntries(new Headers(init.headers)),
-        lookup: publicOnlyLookup(),
-        signal: init.signal,
-        agent: false,
-      },
-      (res) => {
-        const status = res.statusCode ?? 502;
-        if (status >= 300 && status < 400) {
-          res.destroy();
-          reject(new Error(`Refusing to follow a redirect (HTTP ${status})`));
-          return;
-        }
-        const headers = new Headers();
-        for (const [name, value] of Object.entries(res.headers)) {
-          if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(", ") : value);
-        }
-        const hasBody = status !== 204 && status !== 205;
-        if (!hasBody) res.resume();
-        resolve(
-          new Response(hasBody ? (Readable.toWeb(res) as ReadableStream<Uint8Array>) : null, { status, headers })
-        );
+    let req: ClientRequest | undefined;
+    const settle = (result: Response | Error) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      req?.destroy();
+      if (result instanceof Error) reject(result);
+      else resolve(result);
+    };
+    const onAbort = () => settle(new Error("Metadata request aborted"));
+    const timer = setTimeout(() => settle(new Error("Metadata request timeout")), timeoutMs);
+
+    req = send((res) => {
+      const status = res.statusCode ?? 0;
+      if (status < 200 || status > 599 || (status >= 300 && status < 400)) {
+        // Redirects are refused: the target would need all the same checks.
+        return settle(new Error(`Refusing the metadata response (HTTP ${status})`));
       }
-    );
-    req.on("error", reject);
-    req.end();
+      const chunks: Buffer[] = [];
+      let size = 0;
+      res.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > MAX_DOCUMENT_BYTES) return settle(new Error("Metadata response is too large"));
+        chunks.push(chunk);
+      });
+      res.on("error", settle);
+      res.on("end", () => {
+        const headers = new Headers({ "content-type": res.headers["content-type"] ?? "application/json" });
+        const body = status === 204 || status === 205 ? null : Buffer.concat(chunks).toString("utf8");
+        settle(new Response(body, { status, headers }));
+      });
+    });
+    req.on("error", settle);
+    req.on("upgrade", (_res, socket) => {
+      socket.destroy();
+      settle(new Error("Refusing the metadata response (protocol upgrade)"));
+    });
+    req.on("close", () => settle(new Error("Metadata connection closed early")));
+    signal?.addEventListener("abort", onAbort);
+    if (signal?.aborted) onAbort();
+    else req.end();
   });
 }

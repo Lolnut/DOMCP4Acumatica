@@ -34,6 +34,7 @@ type AuthEnv = Env & {
       scope: string[];
       props: Record<string, unknown>;
     }): Promise<{ redirectTo: string }>;
+    lookupClient(clientId: string): Promise<{ clientName?: string } | null>;
   };
 };
 
@@ -103,15 +104,14 @@ app.get("/authorize", async (c) => {
   // this guard the throw surfaces as an opaque HTTP 500; catch it and return
   // a diagnosable error instead. A fetch/network failure is an upstream
   // problem (502); anything else is a bad request (400).
-  let oauthReqInfo;
+  let oauthReqInfo: OAuthReqInfo;
   try {
-    oauthReqInfo = await c.env.OAUTH_PROVIDER.parseAuthRequest(c.req.raw);
+    oauthReqInfo = (await c.env.OAUTH_PROVIDER.parseAuthRequest(c.req.raw)) as OAuthReqInfo;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const clientId = c.req.query("client_id") ?? "(none)";
-    console.log(
-      `authorize_parse_failed client_id=${clientId} error=${msg}`
-    );
+    // As JSON, so that line breaks in the client ID can't fake a log entry.
+    console.log(JSON.stringify({ level: "warn", type: "authorize_parse_failed", clientId, error: msg }));
     const looksLikeFetch = /fetch|network|timeout|502|503|504|upstream|unhealthy/i.test(
       msg
     );
@@ -124,8 +124,16 @@ app.get("/authorize", async (c) => {
       looksLikeFetch ? 502 : 400
     );
   }
-  if (!oauthReqInfo) {
+  if (!oauthReqInfo || !URL.canParse(oauthReqInfo.redirectUri)) {
     return c.text("Invalid OAuth request", 400);
+  }
+
+  if (!redirectAllowed(oauthReqInfo.redirectUri, c.env.ALLOWED_REDIRECT_HOSTS)) {
+    return c.text(
+      `This server does not allow sign-ins that return to ${redirectLabel(oauthReqInfo.redirectUri)}. ` +
+        `An administrator can add its host name to ALLOWED_REDIRECT_HOSTS.`,
+      403
+    );
   }
 
   const state = crypto.randomUUID();
@@ -204,9 +212,10 @@ app.get("/callback", async (c) => {
   const cookies = parseCookies(c.req.header("cookie"));
   const cookieState = cookies[OAUTH_STATE_COOKIE];
   if (!cookieState || cookieState !== state) {
-    logAuthEvent("callback_state_mismatch", "unknown", {
-      hasCookie: Boolean(cookieState),
-    });
+    // Server output only: anyone can cause these, and the audit log is kept.
+    console.log(
+      JSON.stringify({ level: "warn", type: "callback_state_mismatch", hasCookie: Boolean(cookieState) })
+    );
     // Burn the state record so a subsequent replay with the same
     // `state` query parameter cannot succeed even if the attacker later
     // manages to plant the matching cookie. State records are
@@ -422,7 +431,12 @@ app.get("/consent", async (c) => {
   }
 
   const pending: PendingConsent = JSON.parse(await decryptString(stored, c.env.COOKIE_ENCRYPTION_KEY));
-  return c.html(renderConsentPage(consentId, pending.acumaticaDisplayName));
+  const { clientId, redirectUri } = pending.oauthReqInfo;
+  const client = await c.env.OAUTH_PROVIDER.lookupClient(clientId).catch(() => null);
+  c.header("Content-Security-Policy", "frame-ancestors 'none'");
+  c.header("X-Frame-Options", "DENY");
+  c.header("Cache-Control", "no-store");
+  return c.html(renderConsentPage(consentId, pending.acumaticaDisplayName, client?.clientName, redirectUri));
 });
 
 app.post("/consent", async (c) => {
@@ -471,7 +485,12 @@ app.post("/consent", async (c) => {
     },
   });
 
-  logAuthEvent("login_success", pending.acumaticaUsername);
+  c.env.OAUTH_KV.keepClient(pending.oauthReqInfo.clientId);
+
+  logAuthEvent("login_success", pending.acumaticaUsername, {
+    clientId: pending.oauthReqInfo.clientId,
+    returnsTo: redirectLabel(pending.oauthReqInfo.redirectUri),
+  });
 
   return c.redirect(redirectTo);
 });
@@ -683,7 +702,30 @@ function renderAccessDeniedPage(displayName: string): string {
 </html>`;
 }
 
-function renderConsentPage(consentId: string, displayName: string): string {
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** Who receives the access, in a form the user can judge. */
+function redirectLabel(redirectUri: string): string {
+  const url = new URL(redirectUri);
+  if (LOOPBACK_HOSTS.has(url.hostname)) return `a program on your own computer (${url.host})`;
+  if (url.protocol === "https:") return url.host;
+  return `${url.protocol}//${url.host}`;
+}
+
+/** Loopback addresses are always allowed: they never leave the user's computer. */
+function redirectAllowed(redirectUri: string, allowedHosts: string | undefined): boolean {
+  const allowed = (allowedHosts ?? "").split(",").map((host) => host.trim().toLowerCase()).filter(Boolean);
+  if (allowed.length === 0) return true;
+  const { hostname } = new URL(redirectUri);
+  return LOOPBACK_HOSTS.has(hostname) || allowed.includes(hostname.toLowerCase());
+}
+
+function renderConsentPage(
+  consentId: string,
+  displayName: string,
+  clientName: string | undefined,
+  redirectUri: string
+): string {
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -702,6 +744,9 @@ function renderConsentPage(consentId: string, displayName: string): string {
     .warning-banner p { margin: 0; font-size: 0.95rem; opacity: 0.95; }
     .info-box { background: #f8f9fa; border: 1px solid #dee2e6; border-radius: 6px; padding: 16px 20px; margin: 20px 0; font-size: 0.9rem; }
     .info-box strong { display: block; margin-bottom: 4px; }
+    .recipient { border: 2px solid #dc3545; border-radius: 6px; padding: 12px 20px; margin: 20px 0; }
+    .recipient p { margin: 6px 0; }
+    .recipient-host { font-size: 1.3rem; font-weight: 700; word-break: break-all; }
     button { background: #2563eb; color: #fff; border: none; padding: 12px 32px; border-radius: 6px; font-size: 1rem; cursor: pointer; margin-top: 16px; }
     button:hover { background: #1d4ed8; }
   </style>
@@ -716,6 +761,12 @@ function renderConsentPage(consentId: string, displayName: string): string {
   </div>
   <div class="card">
     <h1>Hello, ${escapeHtml(displayName)}</h1>
+    <div class="recipient">
+      <p>Access to your Acumatica data will be given to:</p>
+      <p class="recipient-host">${escapeHtml(redirectLabel(redirectUri))}</p>
+      <p>It calls itself <strong>${escapeHtml(clientName || "(no name given)")}</strong>. This name is not verified.</p>
+      <p><strong>Close this page if you did not just start connecting this app yourself,</strong> or if someone sent you the link.</p>
+    </div>
     <p>By continuing, you acknowledge that:</p>
     <ul>
       <li>Acumatica data you access through the AI assistant will be <strong>sent to an external AI model</strong> for processing</li>

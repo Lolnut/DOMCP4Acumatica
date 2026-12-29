@@ -5,6 +5,7 @@
 // Bundled first because src/ uses import paths that Node can't resolve itself.
 
 import { test } from "node:test";
+import type { TestContext } from "node:test";
 import assert from "node:assert";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -16,11 +17,12 @@ const bundle = await build({
   platform: "node",
   format: "esm",
 });
-const { getGiRegistry } = await import(
+const { getGiRegistry, expireGiRegistry } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`
 );
 
-test("the registry picks up changes, retries after failure, and shares one build", async (t) => {
+/** `exposed`: what the feed returns, or the HTTP status it fails with. */
+function setUp(t: TestContext, state: { exposed: string[] | number; builds: number }) {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const values = new Map<string, string>();
   const env = {
@@ -34,15 +36,15 @@ test("the registry picks up changes, retries after failure, and shares one build
       delete: async (k: string) => void values.delete(k),
       list: async () => ({ keys: [], list_complete: true }),
     },
-    tokenProvider: { getAccessToken: async () => ({ status: "ok", accessToken: "t" }) },
+    tokenProvider: { getAccessToken: async (user: string) => ({ status: "ok", accessToken: user }) },
   };
-  let exposed: string[] | null = null;
-  let builds = 0;
-  t.mock.method(globalThis, "fetch", async (input: string | URL) => {
+  t.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes("/MCPGIs")) {
-      builds++;
-      if (!exposed) return new Response("", { status: 403 });
+      state.builds++;
+      const { exposed } = state;
+      if (typeof exposed === "number") return new Response("", { status: exposed });
+      if (new Headers(init?.headers).get("authorization") === "Bearer no-access") return new Response("", { status: 403 });
       return Response.json({ value: exposed.map((Name) => ({ Name })) });
     }
     if (url.includes("$metadata")) return new Response("<edmx/>", { headers: { "Content-Type": "application/xml" } });
@@ -50,22 +52,57 @@ test("the registry picks up changes, retries after failure, and shares one build
   });
   t.mock.method(console, "log", () => {});
   t.mock.method(console, "error", () => {});
-  const names = async () => (await getGiRegistry(env, "alice"))?.gis.map((g: any) => g.giName) ?? null;
+  return {
+    env,
+    names: async (user = "alice"): Promise<string[] | null> =>
+      (await getGiRegistry(env, user))?.gis.map((g: any) => g.giName) ?? null,
+  };
+}
+
+test("the registry picks up changes, retries after failure, and shares one build", async (t) => {
+  const state = { exposed: 403 as string[] | number, builds: 0 };
+  const { env, names } = setUp(t, state);
+  await expireGiRegistry(env);
 
   assert.equal(await names(), null);
-  exposed = ["A"];
+  state.exposed = ["A"];
   assert.equal(await names(), null, "waits before retrying a failed build");
   t.mock.timers.tick(61_000);
-  builds = 0;
+  state.builds = 0;
   assert.deepEqual(await Promise.all([names(), names(), names()]), [["A"], ["A"], ["A"]]);
-  assert.equal(builds, 1);
+  assert.equal(state.builds, 1);
 
-  exposed = ["B"];
+  state.exposed = ["B"];
   assert.deepEqual(await names(), ["A"], "reused while fresh");
   t.mock.timers.tick(3_600_000);
   assert.deepEqual(await names(), ["B"], "rebuilt once stale");
 
-  exposed = null;
+  state.exposed = 403;
   t.mock.timers.tick(3_600_000);
   assert.deepEqual(await names(), ["B"], "last good copy survives a failed rebuild");
+});
+
+test("a user without feed access doesn't switch the gate off for others", async (t) => {
+  const state = { exposed: ["A"] as string[] | number, builds: 0 };
+  const { env, names } = setUp(t, state);
+  await expireGiRegistry(env);
+  assert.deepEqual(await Promise.all([names("no-access"), names("alice")]), [null, ["A"]]);
+  assert.deepEqual(await names("no-access"), ["A"], "uses what the other user built");
+
+  // Any user can clear the cache; the last good copy must survive it.
+  await expireGiRegistry(env);
+  assert.deepEqual(await names("no-access"), ["A"]);
+  state.exposed = ["B"];
+  assert.deepEqual(await names("alice"), ["B"], "a clear makes the next build read new data");
+});
+
+test("feeds that don't exist are not asked for every minute", async (t) => {
+  const state = { exposed: 404 as string[] | number, builds: 0 };
+  const { env, names } = setUp(t, state);
+  await expireGiRegistry(env);
+  for (let minute = 0; minute < 14; minute++) {
+    assert.equal(await names(), null);
+    t.mock.timers.tick(60_000);
+  }
+  assert.equal(state.builds, 1);
 });

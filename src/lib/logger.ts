@@ -61,8 +61,7 @@ export function logAuthEvent(
   eventType:
     | "login_success"
     | "login_denied"
-    | "consent_accepted"
-    | "callback_state_mismatch",
+    | "consent_accepted",
   username: string,
   details?: Record<string, unknown>
 ): void {

@@ -5,7 +5,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { AcumaticaAuthHandler } from "./auth/acumatica-auth-handler";
 import type { IAuditLog } from "./lib/audit-log";
 import type { IBlobStore } from "./lib/blob-store";
-import { CLIENT_IP_HEADER } from "./lib/client-ip";
+import { CLIENT_IP_HEADER, rateLimitKey } from "./lib/client-ip";
 import type { ITokenManager } from "./lib/token-provider";
 import { AcumaticaMcpServer } from "./mcp-server";
 import { OAuthKv, type SqliteStore } from "./platform/sqlite-store";
@@ -13,13 +13,23 @@ import type { ServerConfig } from "./server-config";
 import type { AppEnv, AuthProps, Env } from "./types/acumatica";
 
 /** Large enough for a pasted Generic Inquiry export. Caddy enforces the same limit. */
-const MAX_BODY_BYTES = 4 * 1024 * 1024;
-
+const MAX_MCP_BODY_BYTES = 4 * 1024 * 1024;
+/** Everything else is a short form or JSON object, mostly from anonymous callers. */
+const MAX_BODY_BYTES = 16 * 1024;
 /**
- * Client registration is open to anyone and each one is stored for good, so
- * cap how fast one address can create them.
+ * The OAuth library's form parsing takes quadratic time or worse in the number
+ * of fields. All users share one thread, so a long form would stop the server.
  */
+const MAX_FORM_FIELDS = 50;
+
+/** Client registration is open to anyone, so cap how fast one address can do it. */
 const REGISTRATIONS_PER_HOUR = 60;
+/**
+ * Per address, across the login endpoints, which anyone can call. High because
+ * an office, or Claude's own servers, can share one address.
+ */
+const LOGIN_REQUESTS_PER_MINUTE = 300;
+const LOGIN_PATHS = new Set(["/authorize", "/callback", "/consent", "/token", "/register"]);
 
 export interface AppDependencies {
   config: ServerConfig;
@@ -94,28 +104,48 @@ export function createApp({ config, store, tokenManager, auditLog, indexStore }:
     } while (cursor);
   }
 
-  const allowRegistration = hourlyLimit(REGISTRATIONS_PER_HOUR);
+  const allowRegistration = windowLimit(REGISTRATIONS_PER_HOUR, 3_600_000);
+  const allowLoginRequest = windowLimit(LOGIN_REQUESTS_PER_MINUTE, 60_000);
 
   return async (request, peerAddress) => {
     const url = new URL(request.url);
 
+    // No route starts with "//", and such a path can be misread as a host name.
+    if (url.pathname.startsWith("//")) return new Response("Not found", { status: 404 });
+
     if (url.pathname === "/health") {
       store.ping(); // throws, so an unusable database reports unhealthy
+      if (auditLog.writeFailed) return new Response("Audit log can't be written", { status: 503 });
     } else if (url.host !== config.publicUrl.host) {
       // Login redirects and token audiences are built from the public URL.
       return new Response("Unknown host", { status: 421 });
     }
 
-    if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) {
-      return new Response("Request too large", { status: 413 });
-    }
-
     const clientIp = clientAddress(request, peerAddress, config.trustProxy);
-    if (url.pathname === "/register" && request.method === "POST" && !allowRegistration(clientIp)) {
+    const limitKey = rateLimitKey(clientIp);
+    if (LOGIN_PATHS.has(url.pathname) && !allowLoginRequest(limitKey)) {
+      return new Response("Too many requests. Try again in a minute.", { status: 429, headers: { "Retry-After": "60" } });
+    }
+    if (url.pathname === "/register" && request.method === "POST" && !allowRegistration(limitKey)) {
       return Response.json(
         { error: "temporarily_unavailable", error_description: "Too many client registrations. Try again later." },
         { status: 429, headers: { "Retry-After": "3600" } }
       );
+    }
+
+    let body: Uint8Array<ArrayBuffer> | null | undefined;
+    try {
+      body = await readBody(request, url.pathname === "/mcp" ? MAX_MCP_BODY_BYTES : MAX_BODY_BYTES);
+    } catch {
+      return new Response("Incomplete request", { status: 400 }); // the client went away
+    }
+    if (body === null) return new Response("Request too large", { status: 413 });
+    if (
+      body &&
+      request.headers.get("content-type")?.includes("application/x-www-form-urlencoded") &&
+      body.filter((byte) => byte === AMPERSAND).length >= MAX_FORM_FIELDS
+    ) {
+      return new Response("Too many form fields", { status: 400 });
     }
 
     const headers = new Headers(request.headers);
@@ -123,14 +153,17 @@ export function createApp({ config, store, tokenManager, auditLog, indexStore }:
 
     // TLS ends at the proxy, so the incoming URL says http. Handlers build
     // absolute URLs from request.url; give them the public one.
-    const publicRequest = new Request(new URL(url.pathname + url.search, config.publicUrl), {
+    // Assigned part by part, so nothing in the path can change the host.
+    const publicUrl = new URL(config.publicUrl);
+    publicUrl.pathname = url.pathname;
+    publicUrl.search = url.search;
+    const publicRequest = new Request(publicUrl, {
       method: request.method,
       headers,
-      body: request.body,
+      body,
       signal: request.signal,
       redirect: "manual",
-      duplex: "half",
-    } as RequestInit);
+    });
 
     return provider.fetch(publicRequest, { ...baseEnv }, executionContext());
   };
@@ -144,14 +177,36 @@ function clientAddress(request: Request, peerAddress: string | undefined, trustP
   return (forwarded || peerAddress || "unknown").replace(/^::ffff:/, "");
 }
 
+const AMPERSAND = 0x26;
+
+/** The request body, undefined if there is none, or null if it is over the limit. */
+async function readBody(request: Request, maxBytes: number): Promise<Uint8Array<ArrayBuffer> | null | undefined> {
+  if (!request.body) return undefined;
+  if (Number(request.headers.get("content-length") ?? 0) > maxBytes) return null;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of request.body as unknown as AsyncIterable<Uint8Array>) {
+    size += chunk.length;
+    if (size > maxBytes) return null;
+    chunks.push(chunk);
+  }
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return body;
+}
+
 /** Fixed-window counter per address. */
-function hourlyLimit(max: number): (address: string) => boolean {
-  let hour = 0;
+function windowLimit(max: number, windowMs: number): (address: string) => boolean {
+  let window = 0;
   let counts = new Map<string, number>();
   return (address) => {
-    const current = Math.floor(Date.now() / 3_600_000);
-    if (current !== hour) {
-      hour = current;
+    const current = Math.floor(Date.now() / windowMs);
+    if (current !== window) {
+      window = current;
       counts = new Map();
     }
     const count = (counts.get(address) ?? 0) + 1;

@@ -14,7 +14,7 @@ import {
 } from "../lib/preflight";
 import { pickAcumaticaTargetEnv } from "../lib/acumatica-target";
 import type { IKeyValueStore } from "../lib/kv-store";
-import { CLIENT_IP_HEADER } from "../lib/client-ip";
+import { CLIENT_IP_HEADER, rateLimitKey } from "../lib/client-ip";
 import { logAdminAction } from "../lib/logger";
 
 // ── Session cookie + CSRF helpers ─────────────────────────────────
@@ -456,7 +456,8 @@ adminApp.post("/login", async (c) => {
 
   // Throttle gate — before reading the password. Once the threshold is hit,
   // every attempt from this IP 429s until the window elapses.
-  const prior = await getLoginFailures(kv, ip);
+  const throttleKey = rateLimitKey(ip);
+  const prior = await getLoginFailures(kv, throttleKey);
   if (prior >= LOGIN_FAIL_THRESHOLD) {
     return c.html(
       renderLoginPage(
@@ -483,9 +484,10 @@ adminApp.post("/login", async (c) => {
     // Constant-ish floor on failure time so attackers can't distinguish
     // early-reject (throttle) from late-reject (mismatch) timings.
     const [count] = await Promise.all([
-      recordLoginFailure(kv, ip),
+      recordLoginFailure(kv, throttleKey),
       new Promise((r) => setTimeout(r, LOGIN_FAIL_DELAY_MS)),
     ]);
+    logAdminAction("login_failed", { ip });
     const remaining = Math.max(0, LOGIN_FAIL_THRESHOLD - count);
     const msg =
       remaining === 0
@@ -495,7 +497,8 @@ adminApp.post("/login", async (c) => {
   }
 
   // Success — clear the failure counter for this IP.
-  await clearLoginFailures(kv, ip);
+  await clearLoginFailures(kv, throttleKey);
+  logAdminAction("login", { ip });
 
   const signingKey = c.env.COOKIE_ENCRYPTION_KEY;
   if (!signingKey) {
@@ -595,7 +598,7 @@ adminApp.get("/settings", async (c) => {
         <label>${cfg.label} ${badge}</label>
         <div class="description">${cfg.description}</div>
         <div style="display:flex;gap:8px;align-items:start">
-          <textarea name="${cfg.key}" id="input-${cfg.key}"${placeholder}>${effectiveValue}</textarea>
+          <textarea name="${cfg.key}" id="input-${cfg.key}"${placeholder}>${attrEscape(effectiveValue)}</textarea>
           <button class="btn btn-primary btn-sm" onclick="saveSetting('${cfg.key}')">Save</button>
           ${kvValue !== null ? `<button class="btn btn-secondary btn-sm" onclick="resetSetting('${cfg.key}')">Reset</button>` : ""}
         </div>
@@ -701,6 +704,7 @@ adminApp.post("/settings/api", async (c) => {
       return c.json({ ok: false, error: "Unknown config key" }, 400);
     }
 
+    const oldValue = await kv.get(`config:${body.key}`);
     if (body.value === null || body.value === "") {
       await deleteConfig(kv, body.key);
     } else {
@@ -710,6 +714,13 @@ adminApp.post("/settings/api", async (c) => {
       }
       await setConfig(kv, body.key, body.value);
     }
+    // null means the environment variable or built-in default applies.
+    logAdminAction("setting_changed", {
+      ip: getClientIp(c),
+      setting: body.key,
+      oldValue,
+      newValue: body.value || null,
+    });
 
     return c.json({ ok: true });
   } catch (err) {
@@ -738,6 +749,7 @@ adminApp.post("/sessions/revoke-all", async (c) => {
     return c.json({ ok: false, error: "Server misconfigured" }, 500);
   }
   const deleted = await revokeAllSessions(c.env.TOKEN_STORE);
+  logAdminAction("admin_sessions_revoked", { ip: getClientIp(c), count: deleted });
   const { sessionCookie, csrfCookie } = await createSession(c.env.TOKEN_STORE, signingKey);
   const headers = new Headers({ "Content-Type": "application/json" });
   headers.append("Set-Cookie", sessionCookie);
@@ -778,17 +790,18 @@ adminApp.get("/gi-alignment", (c) => {
       };
       async function loadAlignment() {
         var box = document.getElementById('gia-results');
+        var esc = function (s) { var d = document.createElement('div'); d.textContent = String(s == null ? '' : s); return d.innerHTML; };
         box.innerHTML = '<div class="empty-state">Loading…</div>';
         try {
           var res = await fetch('/docs/admin/gi-alignment/api');
           var data = await res.json();
-          if (!res.ok) { box.innerHTML = '<div class="alert alert-error">' + (data.error || 'Failed') + '</div>'; return; }
+          if (!res.ok) { box.innerHTML = '<div class="alert alert-error">' + esc(data.error || 'Failed') + '</div>'; return; }
           if (!data.builtAt) {
             box.innerHTML = '<div class="alert alert-error">No GI registry is cached yet. It builds lazily on the next Generic-Inquiry tool call.</div>';
             return;
           }
           if (!data.alignment) {
-            box.innerHTML = '<div class="alert alert-error">The cached registry predates this diagnostic (built ' + data.builtAt + ').<br>Run <code>acumatica_clear_cache</code> with <code>target=gi</code>, then make any GI tool call to force a rebuild.</div>';
+            box.innerHTML = '<div class="alert alert-error">The cached registry predates this diagnostic (built ' + esc(data.builtAt) + ').<br>Run <code>acumatica_clear_cache</code> with <code>target=gi</code>, then make any GI tool call to force a rebuild.</div>';
             return;
           }
           var rows = data.alignment.slice().sort(function (a, b) {
@@ -801,13 +814,13 @@ adminApp.get("/gi-alignment", (c) => {
             (refused.length
               ? '<b>' + refused.length + ' of ' + rows.length + ' GIs refused</b>, hiding ' + lost + ' curated column description' + (lost === 1 ? '' : 's') + '.'
               : '<b>All ' + rows.length + ' GIs aligned.</b>') +
-            ' Registry built ' + data.builtAt + '.</div>';
+            ' Registry built ' + esc(data.builtAt) + '.</div>';
           h += '<table><thead><tr><th>GI</th><th>Status</th><th style="text-align:right">Cols</th><th style="text-align:right">Props</th><th style="text-align:right">Capt</th><th style="text-align:right">Desc</th><th style="text-align:right">Hoist</th><th>What to do</th></tr></thead><tbody>';
           rows.forEach(function (r) {
-            var meta = REASONS[r.status] || [r.status, ''];
+            var meta = REASONS[r.status] || [esc(r.status), ''];
             var ok = r.status === 'aligned';
             h += '<tr' + (ok ? '' : ' style="background:rgba(220,38,38,.04)"') + '>' +
-              '<td><code>' + r.giName + '</code></td>' +
+              '<td><code>' + esc(r.giName) + '</code></td>' +
               '<td>' + (ok ? '<span style="color:#16a34a">&#10003; aligned</span>' : '<b style="color:#dc2626">' + meta[0] + '</b>') + '</td>' +
               '<td style="text-align:right">' + r.activeRows + '</td>' +
               '<td style="text-align:right">' + r.properties + '</td>' +
@@ -1142,6 +1155,15 @@ adminApp.get("/logs", (c) => {
             return;
           }
 
+          const notice = document.getElementById('logs-alert');
+          notice.innerHTML = '';
+          if (data.note) {
+            const box = document.createElement('div');
+            box.className = 'alert alert-info';
+            box.textContent = data.note;
+            notice.appendChild(box);
+          }
+
           if (!data.logs || data.logs.length === 0) {
             document.getElementById('logs-table').innerHTML = '<div class="empty-state">No log entries found for the selected criteria.</div>';
             document.getElementById('logs-pagination').innerHTML = '';
@@ -1190,12 +1212,6 @@ adminApp.get("/logs", (c) => {
           if (data.hasMore) pag += ' <button class="btn btn-secondary btn-sm" onclick="loadLogs(' + (currentPage + 1) + ')">Next</button>';
           document.getElementById('logs-pagination').innerHTML = pag;
 
-          if (data.timedOut) {
-            document.getElementById('logs-alert').innerHTML = '<div class="alert alert-info">' + esc(data.note || 'Search time budget exceeded; results may be incomplete.') + '</div>';
-          } else {
-            document.getElementById('logs-alert').innerHTML = '';
-          }
-
         } catch (err) {
           const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
           document.getElementById('logs-table').innerHTML = '<div class="alert alert-error">Failed to load logs: ' + esc(err && err.message) + '</div>';
@@ -1208,14 +1224,16 @@ adminApp.get("/logs", (c) => {
 
 // ── Log reading helpers ──────────────────────────────────────────
 
-/** Generate date strings YYYY-MM-DD from start to end inclusive. */
+const MAX_LOG_DAYS = 31;
+
+/** UTC dates in the range, newest first. Keeps the newest days of a long range. */
 function dateRange(startDate: string, endDate: string): string[] {
   const dates: string[] = [];
   const d = new Date(startDate + "T00:00:00Z");
   const end = new Date(endDate + "T00:00:00Z");
-  while (d <= end && dates.length < 31) {
-    dates.push(d.toISOString().split("T")[0]);
-    d.setUTCDate(d.getUTCDate() + 1);
+  while (end >= d && dates.length < MAX_LOG_DAYS) {
+    dates.push(end.toISOString().split("T")[0]);
+    end.setUTCDate(end.getUTCDate() - 1);
   }
   return dates;
 }
@@ -1254,13 +1272,20 @@ adminApp.get("/logs/api", async (c) => {
 
   try {
     const start = page * pageSize;
+    const dates = dateRange(startDate, endDate);
     const { entries, filesRead, timedOut } = await c.env.AUDIT_LOG.query({
-      dates: dateRange(startDate, endDate),
+      dates,
       matches: (entry) => matchesFilters(entry, filterType, filterUsername, filterTool),
       // One more than the page needs, to tell whether there is a next page.
       limit: start + pageSize + 1,
       timeBudgetMs: LOG_SEARCH_BUDGET_MS,
     });
+
+    const notes: string[] = [];
+    if (dates.length === MAX_LOG_DAYS && dates[dates.length - 1] > startDate) {
+      notes.push(`Only the last ${MAX_LOG_DAYS} days of this range were searched.`);
+    }
+    if (timedOut) notes.push("The search took too long, so results may be incomplete. Narrow the date range.");
 
     return c.json({
       logs: entries.slice(start, start + pageSize),
@@ -1269,9 +1294,7 @@ adminApp.get("/logs/api", async (c) => {
       page,
       pageSize,
       timedOut,
-      ...(timedOut
-        ? { note: "The search took too long, so results may be incomplete. Narrow the date range." }
-        : {}),
+      note: notes.join(" ") || undefined,
     });
   } catch (err) {
     return c.json({ error: err instanceof Error ? err.message : "Failed to read logs" }, 500);
