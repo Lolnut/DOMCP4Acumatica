@@ -69,11 +69,23 @@ export function createApp({ config, store, tokenManager, auditLog, indexStore }:
       if (request.method !== "POST") {
         return new Response("Method not allowed", { status: 405, headers: { Allow: "POST" } });
       }
+      // Read only now that the library has checked the token: strangers must not
+      // be able to fill the memory with large bodies.
+      let body: Uint8Array<ArrayBuffer> | null | undefined;
+      try {
+        body = await readBody(request, MAX_MCP_BODY_BYTES);
+      } catch {
+        return new Response("Incomplete request", { status: 400 });
+      }
+      if (body === null) return new Response("Request too large", { status: 413 });
+
       const mcp = new AcumaticaMcpServer(appEnv, ctx.props as AuthProps, revokeUserGrants);
       await mcp.init();
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       await mcp.server.connect(transport);
-      return transport.handleRequest(request);
+      return transport.handleRequest(
+        new Request(request.url, { method: "POST", headers: request.headers, body, signal: request.signal })
+      );
     },
   };
 
@@ -111,11 +123,15 @@ export function createApp({ config, store, tokenManager, auditLog, indexStore }:
     const url = new URL(request.url);
 
     // No route starts with "//", and such a path can be misread as a host name.
-    if (url.pathname.startsWith("//")) return new Response("Not found", { status: 404 });
+    // No route needs "%" either, and Hono decodes it: "/%61uthorize" would reach
+    // the login page without being counted below.
+    if (url.pathname.startsWith("//") || url.pathname.includes("%")) {
+      return new Response("Not found", { status: 404 });
+    }
 
     if (url.pathname === "/health") {
       store.ping(); // throws, so an unusable database reports unhealthy
-      if (auditLog.writeFailed) return new Response("Audit log can't be written", { status: 503 });
+      if (!auditLog.isWritable()) return new Response("Audit log can't be written", { status: 503 });
     } else if (url.host !== config.publicUrl.host) {
       // Login redirects and token audiences are built from the public URL.
       return new Response("Unknown host", { status: 421 });
@@ -133,13 +149,18 @@ export function createApp({ config, store, tokenManager, auditLog, indexStore }:
       );
     }
 
+    // The body of an /mcp request is read by mcpHandler, after the token check.
+    const isMcp = url.pathname === "/mcp";
     let body: Uint8Array<ArrayBuffer> | null | undefined;
     try {
-      body = await readBody(request, url.pathname === "/mcp" ? MAX_MCP_BODY_BYTES : MAX_BODY_BYTES);
+      body = isMcp ? undefined : await readBody(request, MAX_BODY_BYTES);
     } catch {
       return new Response("Incomplete request", { status: 400 }); // the client went away
     }
-    if (body === null) return new Response("Request too large", { status: 413 });
+    if (body === null) {
+      void discardBody(request);
+      return new Response("Request too large", { status: 413 });
+    }
     if (
       body &&
       request.headers.get("content-type")?.includes("application/x-www-form-urlencoded") &&
@@ -160,12 +181,15 @@ export function createApp({ config, store, tokenManager, auditLog, indexStore }:
     const publicRequest = new Request(publicUrl, {
       method: request.method,
       headers,
-      body,
+      body: isMcp ? request.body : body,
       signal: request.signal,
       redirect: "manual",
-    });
+      duplex: "half",
+    } as RequestInit);
 
-    return provider.fetch(publicRequest, { ...baseEnv }, executionContext());
+    const response = await provider.fetch(publicRequest, { ...baseEnv }, executionContext());
+    if (isMcp) void discardBody(publicRequest); // refused before the body was read
+    return response;
   };
 }
 
@@ -197,6 +221,20 @@ async function readBody(request: Request, maxBytes: number): Promise<Uint8Array<
     offset += chunk.length;
   }
   return body;
+}
+
+/**
+ * Throw away a body nobody read. Otherwise the HTTP library closes the
+ * connection half a second after the reply, just as the client or proxy may be
+ * sending its next request on it. It still closes ones that are never finished.
+ */
+async function discardBody(request: Request): Promise<void> {
+  if (!request.body || request.bodyUsed || request.body.locked) return;
+  try {
+    for await (const _chunk of request.body as unknown as AsyncIterable<Uint8Array>);
+  } catch {
+    // the client went away
+  }
 }
 
 /** Fixed-window counter per address. */

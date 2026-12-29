@@ -9,7 +9,7 @@ import { execFileSync, spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { request as httpRequest } from "node:http";
+import { Agent, request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -414,7 +414,7 @@ test("the consent page names who gets access and can't be framed", async () => {
 
 test("ALLOWED_REDIRECT_HOSTS limits where logins can return to", async () => {
   await stopServer();
-  await startServer({ ALLOWED_REDIRECT_HOSTS: "claude.ai" });
+  await startServer({ ALLOWED_REDIRECT_HOSTS: "claude.ai,goodapp://" });
   const status = async (redirect: string) => {
     const url = new URL(authorizeUrl(await register({ redirect_uris: [redirect] })));
     url.searchParams.set("redirect_uri", redirect);
@@ -424,6 +424,10 @@ test("ALLOWED_REDIRECT_HOSTS limits where logins can return to", async () => {
   assert.equal(await status("https://claude.ai.attacker.example/cb"), 403);
   assert.equal(await status("https://claude.ai/api/mcp/auth_callback"), 302);
   assert.equal(await status(REDIRECT), 302);
+  assert.equal(await status("http://claude.ai/cb"), 403);
+  assert.equal(await status("evilapp://claude.ai/cb"), 403);
+  assert.equal(await status("evilapp://localhost/cb"), 403);
+  assert.equal(await status("goodapp://cb"), 302);
   await stopServer();
   await startServer();
 });
@@ -517,6 +521,80 @@ test("a form with thousands of fields can't stall the server", async () => {
   });
   assert.equal(response.status, 400);
   assert.ok(Date.now() - started < 500);
+});
+
+test("percent-encoded paths can't skip the login limit", async () => {
+  for (const path of ["/%61uthorize", "/%63allback?code=x&state=y", "/%63onsent?id=x", "/%2561uthorize"]) {
+    assert.equal((await noFollow(base + path)).status, 404, path);
+  }
+});
+
+/** Sends the start of a large /mcp request and returns the status, without ever finishing it. */
+function unfinishedMcp(authorization?: string): Promise<number | "waiting"> {
+  return new Promise((resolve) => {
+    const request = httpRequest({
+      port, host: "localhost", method: "POST", path: "/mcp",
+      headers: { ...JSON_TYPE, "Content-Length": 4_000_000, ...(authorization ? { Authorization: authorization } : {}) },
+    });
+    const finish = (result: number | "waiting") => {
+      clearTimeout(timer);
+      resolve(result);
+      request.destroy();
+    };
+    const timer = setTimeout(() => finish("waiting"), 1500);
+    request.on("response", (res) => finish(res.statusCode!));
+    request.on("error", () => {});
+    request.write("x".repeat(1024));
+  });
+}
+
+test("an /mcp body is read only after the token is checked", async () => {
+  const { accessToken } = await logIn();
+  const answers = await Promise.all([
+    unfinishedMcp(),
+    unfinishedMcp("Bearer alice:made:up"),
+    unfinishedMcp(`Bearer ${accessToken}`),
+  ]);
+  assert.deepEqual(answers, [401, 401, "waiting"]);
+
+  const tooLarge = await fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: { ...JSON_TYPE, Authorization: `Bearer ${accessToken}` },
+    body: "x".repeat(4 * 1024 * 1024 + 1),
+  });
+  assert.equal(tooLarge.status, 413);
+});
+
+test("a refused /mcp request leaves the connection usable, unless its body never ends", async () => {
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  const post = (path: string, body: string) =>
+    new Promise<{ status: number; reused: boolean }>((resolve, reject) => {
+      const headers = { ...JSON_TYPE, "Content-Length": body.length };
+      const request = httpRequest({ port, host: "localhost", method: "POST", path, agent, headers }, (res) => {
+        res.resume().on("end", () => resolve({ status: res.statusCode!, reused: request.reusedSocket }));
+      });
+      request.on("error", reject).end(body);
+    });
+  // The library's cut-off is 500 ms after the reply.
+  const pause = () => new Promise((resolve) => setTimeout(resolve, 800));
+  assert.deepEqual(await post("/mcp", "{}"), { status: 401, reused: false });
+  await pause();
+  assert.deepEqual(await post("/mcp", "x".repeat(300_000)), { status: 401, reused: true });
+  await pause();
+  assert.deepEqual(await post("/register", "x".repeat(300_000)), { status: 413, reused: true });
+  await pause();
+  assert.deepEqual(await post("/mcp", "{}"), { status: 401, reused: true });
+  agent.destroy();
+
+  const closed = await new Promise<boolean>((resolve) => {
+    const request = httpRequest({ port, host: "localhost", method: "POST", path: "/mcp", headers: { "Content-Length": 4_000_000 } });
+    const timer = setTimeout(() => resolve(false), 3000);
+    request.on("error", () => {});
+    request.on("response", (res) => res.resume());
+    request.on("close", () => { clearTimeout(timer); resolve(true); });
+    request.write("x");
+  });
+  assert.equal(closed, true);
 });
 
 test("login endpoints are limited per address", async () => {

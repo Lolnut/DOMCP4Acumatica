@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { lookup as dnsLookup } from "node:dns";
+import { Resolver as DnsResolver } from "node:dns";
 import type { LookupAddress } from "node:dns";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { request } from "node:https";
@@ -18,6 +18,7 @@ import type { LookupFunction } from "node:net";
  * own DNS lookup, so the address checked is the address used.
  */
 
+const DNS_TIMEOUT_MS = 5_000;
 const FETCH_TIMEOUT_MS = 10_000;
 /** Just over the OAuth library's own 5 KB limit. */
 const MAX_DOCUMENT_BYTES = 6 * 1024;
@@ -74,10 +75,35 @@ type Resolver = (
   callback: (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void
 ) => void;
 
-const systemResolver: Resolver = (hostname, callback) => dnsLookup(hostname, { all: true }, callback);
+/**
+ * Not dns.lookup(): that runs on a small thread pool shared with every other
+ * lookup and can't be cancelled, so names that never answer would also block
+ * the lookup of the Acumatica host.
+ */
+export function dnsResolver(timeoutMs = DNS_TIMEOUT_MS, servers?: string[]): Resolver {
+  return (hostname, callback) => {
+    const dns = new DnsResolver();
+    if (servers) dns.setServers(servers);
+    const timer = setTimeout(() => dns.cancel(), timeoutMs);
+    const addresses: LookupAddress[] = [];
+    let waiting = 2;
+    let failure: NodeJS.ErrnoException | null = null;
+    // Most names have only one kind of address, so one failure is fine.
+    const done = (family: number) => (err: NodeJS.ErrnoException | null, found: string[]) => {
+      if (err) failure = err;
+      else addresses.push(...found.map((address) => ({ address, family })));
+      if (--waiting > 0) return;
+      clearTimeout(timer);
+      if (addresses.length > 0) callback(null, addresses.sort((a, b) => a.family - b.family));
+      else callback(failure, []);
+    };
+    dns.resolve4(hostname, done(4));
+    dns.resolve6(hostname, done(6));
+  };
+}
 
 /** A `lookup` for net.connect that fails if any resolved address is not public. */
-export function publicOnlyLookup(resolver: Resolver = systemResolver): LookupFunction {
+export function publicOnlyLookup(resolver: Resolver = dnsResolver()): LookupFunction {
   return (hostname, options, callback) => {
     resolver(hostname, (err, addresses) => {
       if (err) return callback(err, "", 0);
@@ -103,6 +129,9 @@ export async function guardedFetch(
   if (isIP(host) && !isPublicAddress(host)) {
     throw new Error(`Refusing to connect to ${host}: not a public address`);
   }
+
+  // Names without a dot are never public: localhost, or another container.
+  if (!isIP(host) && !host.includes(".")) throw new Error(`Refusing to connect to ${host}: not a public name`);
 
   const cached = cache.get(url.href);
   if (cached && cached.expires > Date.now()) return new Response(cached.body, { headers: cached.headers });

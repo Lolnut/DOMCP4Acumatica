@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { appendFileSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
@@ -9,17 +9,39 @@ import type { AuditEntry, AuditQuery, AuditQueryResult, IAuditLog } from "../lib
 const FILE_NAME = /^(\d{4}-\d{2}-\d{2})\.ndjson$/;
 const CHUNK_BYTES = 64 * 1024;
 const NEWLINE = 10;
+const PROBE_BYTES = 16 * 1024;
 
 /** One NDJSON file per UTC day: `<dir>/YYYY-MM-DD.ndjson`. */
 export class FileAuditLog implements IAuditLog {
   private readonly dir: string;
-
-  writeFailed = false;
+  /** Starts as true: a restart must not hide a disk that is still full. */
+  private writeFailed = true;
   private lastFile?: string;
 
   constructor(dir: string) {
     this.dir = dir;
     mkdirSync(dir, { recursive: true });
+  }
+
+  private todaysFile(): string {
+    return join(this.dir, `${new Date().toISOString().slice(0, 10)}.ndjson`);
+  }
+
+  /** After a failure this tries a real write, so it recovers without waiting for an entry. */
+  isWritable(): boolean {
+    if (!this.writeFailed) return true;
+    const probe = join(this.dir, ".write-test");
+    try {
+      // Bigger than a disk block: a full disk can still take a few more bytes.
+      writeFileSync(probe, Buffer.alloc(PROBE_BYTES));
+      appendFileSync(this.todaysFile(), "\n");
+      this.writeFailed = false;
+    } catch {
+      // still failing
+    } finally {
+      rmSync(probe, { force: true });
+    }
+    return !this.writeFailed;
   }
 
   /**
@@ -29,16 +51,16 @@ export class FileAuditLog implements IAuditLog {
    */
   append(entry: AuditEntry): void {
     try {
-      const day = new Date().toISOString().slice(0, 10);
-      const file = join(this.dir, `${day}.ndjson`);
+      const file = this.todaysFile();
       // A crash or full disk can leave half a line. End it, or this entry would
       // be glued to it and lost as well. Readers skip empty lines.
-      const separator = file === this.lastFile && !this.writeFailed ? "" : "\n";
+      const separator = file === this.lastFile ? "" : "\n";
       appendFileSync(file, separator + JSON.stringify(entry) + "\n");
       this.lastFile = file;
       this.writeFailed = false;
     } catch (err) {
       this.writeFailed = true;
+      this.lastFile = undefined;
       console.error(
         JSON.stringify({
           level: "error",

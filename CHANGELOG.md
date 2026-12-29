@@ -24,7 +24,7 @@ prefix tracks the targeted Acumatica release, 2025 R2).
 - **Users that Acumatica can't identify no longer share a token.** If both identity lookups returned an error status, the user was stored as `unknown`, so a second such user replaced the first one's Acumatica token and both then acted as the second. Each now gets a unique name.
 - Client metadata URLs are fetched only over HTTPS and only from public IP addresses, without following redirects. Cloudflare used to enforce this.
 - The admin login lockout uses the address reported by our own proxy; client-supplied address headers are ignored.
-- Requests for a host other than `PUBLIC_URL` are refused. Limits now apply to body size (16 KB, or 4 MB on `/mcp`), form fields (50), login requests (300 a minute per address) and client registrations (60 an hour per address). Without them, one small anonymous form could stall the server.
+- Requests for a host other than `PUBLIC_URL` are refused. Limits now apply to body size (16 KB, or 4 MB on `/mcp`), form fields (50), login requests (300 a minute per address) and client registrations (60 an hour per address). Without them, one small anonymous form could stall the server. Large `/mcp` bodies are read only after the token is checked.
 - **`acumatica_describe_inquiry` no longer shows one user's data to another.** The cached sample row was shared by all users for an hour, so a user could see a row from an inquiry Acumatica refuses them. The cache is now per user.
 - **The consent page says who gets access:** the receiving host and the app's own, unverified name. New setting `ALLOWED_REDIRECT_HOSTS` limits which hosts can receive a login.
 - Registered clients that nobody logs in with are deleted after 7 days.

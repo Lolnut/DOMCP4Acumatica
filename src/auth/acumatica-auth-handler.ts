@@ -131,7 +131,7 @@ app.get("/authorize", async (c) => {
   if (!redirectAllowed(oauthReqInfo.redirectUri, c.env.ALLOWED_REDIRECT_HOSTS)) {
     return c.text(
       `This server does not allow sign-ins that return to ${redirectLabel(oauthReqInfo.redirectUri)}. ` +
-        `An administrator can add its host name to ALLOWED_REDIRECT_HOSTS.`,
+        `An administrator can allow it with the ALLOWED_REDIRECT_HOSTS setting.`,
       403
     );
   }
@@ -704,20 +704,30 @@ function renderAccessDeniedPage(displayName: string): string {
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
+/** Any app or website can claim a custom scheme, so only http(s) counts as loopback. */
+function isLoopback(url: URL): boolean {
+  return (url.protocol === "http:" || url.protocol === "https:") && LOOPBACK_HOSTS.has(url.hostname);
+}
+
 /** Who receives the access, in a form the user can judge. */
 function redirectLabel(redirectUri: string): string {
   const url = new URL(redirectUri);
-  if (LOOPBACK_HOSTS.has(url.hostname)) return `a program on your own computer (${url.host})`;
+  if (isLoopback(url)) return `a program on your own computer (${url.host})`;
   if (url.protocol === "https:") return url.host;
   return `${url.protocol}//${url.host}`;
 }
 
-/** Loopback addresses are always allowed: they never leave the user's computer. */
+/**
+ * Entries are host names, reached over https only, or custom schemes such as
+ * "cursor://". Loopback is always allowed: it never leaves the user's computer.
+ */
 function redirectAllowed(redirectUri: string, allowedHosts: string | undefined): boolean {
   const allowed = (allowedHosts ?? "").split(",").map((host) => host.trim().toLowerCase()).filter(Boolean);
   if (allowed.length === 0) return true;
-  const { hostname } = new URL(redirectUri);
-  return LOOPBACK_HOSTS.has(hostname) || allowed.includes(hostname.toLowerCase());
+  const url = new URL(redirectUri);
+  if (isLoopback(url)) return true;
+  if (url.protocol === "https:") return allowed.includes(url.hostname);
+  return url.protocol !== "http:" && allowed.includes(`${url.protocol}//`);
 }
 
 function renderConsentPage(

@@ -22,7 +22,7 @@ const { getGiRegistry, expireGiRegistry } = await import(
 );
 
 /** `exposed`: what the feed returns, or the HTTP status it fails with. */
-function setUp(t: TestContext, state: { exposed: string[] | number; builds: number }) {
+function setUp(t: TestContext, state: { exposed: string[] | number; builds: number; feedGate?: Promise<void> }) {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const values = new Map<string, string>();
   const env = {
@@ -43,6 +43,7 @@ function setUp(t: TestContext, state: { exposed: string[] | number; builds: numb
     if (url.includes("/MCPGIs")) {
       state.builds++;
       const { exposed } = state;
+      await state.feedGate;
       if (typeof exposed === "number") return new Response("", { status: exposed });
       if (new Headers(init?.headers).get("authorization") === "Bearer no-access") return new Response("", { status: 403 });
       return Response.json({ value: exposed.map((Name) => ({ Name })) });
@@ -105,4 +106,23 @@ test("feeds that don't exist are not asked for every minute", async (t) => {
     t.mock.timers.tick(60_000);
   }
   assert.equal(state.builds, 1);
+});
+
+test("a build that was running during a cache clear is not kept", async (t) => {
+  let open = () => {};
+  const state = {
+    exposed: ["A", "Untagged"] as string[] | number,
+    builds: 0,
+    feedGate: new Promise<void>((resolve) => (open = resolve)) as Promise<void> | undefined,
+  };
+  const { env, names } = setUp(t, state);
+  await expireGiRegistry(env);
+  const early = names();
+  while (state.builds === 0) await new Promise((resolve) => setImmediate(resolve));
+  state.exposed = ["A"];
+  await expireGiRegistry(env);
+  open();
+  state.feedGate = undefined;
+  assert.deepEqual(await early, ["A"]);
+  assert.deepEqual(await names(), ["A"]);
 });

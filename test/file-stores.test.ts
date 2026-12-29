@@ -2,7 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileAuditLog } from "../src/platform/file-audit-log.ts";
@@ -55,16 +55,19 @@ test("audit log: an entry after a half-written line is kept, also right after a 
     assert.deepEqual((await log.query({ dates: [today], ...all })).entries, [{ n: 4 }, { n: 3 }, { n: 1 }]);
   }));
 
-test("audit log: reports failed writes until one succeeds", (t) =>
+test("audit log: reports failed writes until writing works again", (t) =>
   withDir(async (dir) => {
     t.mock.method(console, "error", () => {});
     const log = new FileAuditLog(join(dir, "logs"));
     rmSync(join(dir, "logs"), { recursive: true });
     log.append({ n: 1 });
-    assert.equal(log.writeFailed, true);
+    assert.equal(log.isWritable(), false);
     mkdirSync(join(dir, "logs"));
+    assert.equal(log.isWritable(), true, "recovers without a new entry");
     log.append({ n: 2 });
-    assert.equal(log.writeFailed, false);
+    const today = new Date().toISOString().slice(0, 10);
+    assert.deepEqual((await log.query({ dates: [today], ...all })).entries, [{ n: 2 }]);
+    assert.deepEqual(readdirSync(join(dir, "logs")), [`${today}.ndjson`]);
   }));
 
 test("audit log: ignores dates that are not dates", () =>

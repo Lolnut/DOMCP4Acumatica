@@ -1157,7 +1157,7 @@ export interface Env {
   ACUMATICA_PRODUCTION_HOST?: string;
   ACUMATICA_SANDBOX_HOSTS?: string;
   ACUMATICA_PRODUCTION_TENANT?: string;
-  /** Comma-separated hosts that may receive a login. Unset allows any. */
+  /** Comma-separated hosts (https only) or schemes (`app://`) that may receive a login. Unset allows any. */
   ALLOWED_REDIRECT_HOSTS?: string;
   /** Password for the admin console. Unset disables the console. */
   ADMIN_SECRET?: string;

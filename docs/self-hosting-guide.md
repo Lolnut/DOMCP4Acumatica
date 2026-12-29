@@ -55,9 +55,9 @@ Open `https://<your domain>/docs/admin/preflight`, sign in with `ADMIN_SECRET`, 
 
 `.env` holds the settings and secrets; [`.env.example`](https://github.com/Lolnut/DOMCP4Acumatica/blob/main/.env.example) describes each one. After changing it, run `docker compose up -d` (`restart` does not reload it). The server checks its settings at startup and prints every problem it finds.
 
-Keep values in single quotes, so that a `$` is not expanded. Inside them, write `'` as `\'`, and don't end a value with a backslash.
+Keep values in single quotes, so that a `$` is not expanded. Inside them, write `'` as `\'`, and don't end a value with a backslash. That escape works with Docker Compose only; `npm run dev` silently cuts such a value short.
 
-`ALLOWED_REDIRECT_HOSTS` lists the hosts that may receive a login. The example file allows Claude only. Add a host before connecting another web client, such as `chatgpt.com` or `teams.microsoft.com`.
+`ALLOWED_REDIRECT_HOSTS` lists the hosts that may receive a login. The example file allows Claude only. Add a host before connecting another web client, such as `chatgpt.com` or `teams.microsoft.com`. Hosts are allowed over HTTPS only. For a desktop app that uses its own link type, add the scheme, such as `cursor://`.
 
 Redaction patterns, record and rate limits, and the write switch can also be changed at `/docs/admin/settings`. Those values override `.env` and apply to the next request.
 
@@ -109,7 +109,7 @@ Expect a few seconds of downtime. Logins survive the restart.
 
 ## Logs
 
-- **Audit log:** `data/logs/YYYY-MM-DD.ndjson` (UTC dates), searchable at `/docs/admin/logs`. It is kept forever unless you set `AUDIT_LOG_RETENTION_DAYS`. If it can't be written, for example because the disk is full, `/health` returns 503. Point an uptime monitor at `https://<your domain>/health`.
+- **Audit log:** `data/logs/YYYY-MM-DD.ndjson` (UTC dates), searchable at `/docs/admin/logs`. It is kept forever unless you set `AUDIT_LOG_RETENTION_DAYS`. If it can't be written, for example because the disk is full, `/health` returns 503 until writing works again. Point an uptime monitor at `https://<your domain>/health`.
 - **Server output:** `docker compose logs -f app`. Docker keeps the last 50 MB.
 
 ## Running a second instance
