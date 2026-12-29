@@ -1,5 +1,7 @@
 # MCP4Acumatica
 
+> **Fork notice:** This is [DOMCP4Acumatica](https://github.com/Lolnut/DOMCP4Acumatica), a modified fork of [hallboys/MCP4Acumatica](https://github.com/hallboys/MCP4Acumatica) (Copyright 2026 Hall Boys, Inc., Apache 2.0), forked at 0.57.0.
+
 > **Disclaimer:** This project is an independent, community-built integration and is **not affiliated with, endorsed by, or supported by Acumatica, Inc.** "Acumatica" is a registered trademark of Acumatica, Inc. Use of the Acumatica name and API is for interoperability purposes only.
 
 A remote [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that connects Claude to [Acumatica ERP](https://www.acumatica.com) 2025 R2. Runs on Cloudflare Workers with per-user OAuth authentication against your Acumatica instance.
@@ -65,7 +67,7 @@ There are three install paths. All three rely on the same Acumatica-side prerequ
 
 ### Path A — Deploy to Cloudflare button (no terminal)
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hallboys/MCP4Acumatica)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Lolnut/DOMCP4Acumatica)
 
 The button forks this repo to your GitHub account, reads `wrangler.jsonc`, auto-creates the KV namespace and R2 bucket, prompts for secrets, and deploys. Step-by-step:
 
@@ -100,7 +102,7 @@ After this point Claude can connect (see "[Connecting Claude](#connecting-claude
 If you already have `git`, `node`, and `npm`, run:
 
 ```bash
-curl -fsSL https://mcp4acumatica.hallboys.com/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Lolnut/DOMCP4Acumatica/main/install.sh | bash
 ```
 
 This clones the repo, installs dependencies, and runs `./setup.sh`. The setup script prompts for the Acumatica values you must supply (URL, tenant, Connected App client ID and secret), auto-generates the crypto secrets, creates the KV namespace and R2 bucket, uploads secrets, deploys, and then runs the preflight check.
@@ -108,7 +110,7 @@ This clones the repo, installs dependencies, and runs `./setup.sh`. The setup sc
 If you prefer to inspect the script first:
 
 ```bash
-curl -fsSL https://mcp4acumatica.hallboys.com/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/Lolnut/DOMCP4Acumatica/main/install.sh -o install.sh
 less install.sh   # read it
 bash install.sh   # then run
 ```
@@ -118,8 +120,8 @@ bash install.sh   # then run
 #### 1. Clone and install
 
 ```bash
-git clone https://github.com/hallboys/MCP4Acumatica.git
-cd MCP4Acumatica
+git clone https://github.com/Lolnut/DOMCP4Acumatica.git
+cd DOMCP4Acumatica
 npm install
 ```
 

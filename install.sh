@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Copyright 2026 Hall Boys, Inc.
+# Modified for the DOMCP4Acumatica fork.
 # SPDX-License-Identifier: Apache-2.0
 #
 # MCP4Acumatica — one-command installer.
 #
 # Usage:
-#   curl -fsSL https://mcp4acumatica.hallboys.com/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Lolnut/DOMCP4Acumatica/main/install.sh | bash
 #
 # Clones the repo, installs dependencies, and runs ./setup.sh. The
 # setup script itself does the Cloudflare-side wiring (KV, R2,
@@ -13,8 +14,8 @@
 
 set -euo pipefail
 
-REPO="https://github.com/hallboys/MCP4Acumatica.git"
-TARGET="${MCP4ACUMATICA_DIR:-MCP4Acumatica}"
+REPO="https://github.com/Lolnut/DOMCP4Acumatica.git"
+TARGET="${MCP4ACUMATICA_DIR:-DOMCP4Acumatica}"
 
 if [ -t 1 ]; then
   BOLD="$(printf '\033[1m')"

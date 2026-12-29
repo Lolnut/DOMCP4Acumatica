@@ -6,7 +6,7 @@ reports, feature ideas, and pull requests are all welcome.
 
 ## Reporting bugs and requesting features
 
-- Use [GitHub Issues](https://github.com/hallboys/MCP4Acumatica/issues).
+- Use [GitHub Issues](https://github.com/Lolnut/DOMCP4Acumatica/issues).
 - Search existing issues before opening a new one.
 - For bug reports, include: Acumatica version, MCP client (Claude.ai, Claude
   Desktop, Claude Code, ChatGPT, etc.), and the relevant `wrangler tail` or
@@ -26,9 +26,10 @@ reports, feature ideas, and pull requests are all welcome.
 ## Coding conventions
 
 - TypeScript, strict mode. No `any` unless you have a load-bearing reason.
-- Every new `.ts` source file must start with the project copyright header:
+- Keep the existing `Copyright 2026 Hall Boys, Inc.` header on upstream files,
+  and add `// Modified for the DOMCP4Acumatica fork.` below it when you change
+  one. New files written for this fork start with:
   ```
-  // Copyright 2026 Hall Boys, Inc.
   // SPDX-License-Identifier: Apache-2.0
   ```
 - Tool parameter schemas must use simple Zod types (`z.string()`,

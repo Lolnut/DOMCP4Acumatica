@@ -12,14 +12,16 @@ recent `25R2-*` tag.
 
 Use GitHub's private vulnerability reporting:
 
-1. Go to https://github.com/hallboys/MCP4Acumatica/security/advisories/new
+1. Go to https://github.com/Lolnut/DOMCP4Acumatica/security/advisories/new
 2. Describe the issue, affected version/tag, and a proof-of-concept if
    available.
 3. We will acknowledge receipt within 5 business days and aim to provide a
    remediation timeline within 10 business days.
 
-If GitHub Security Advisories is not an option, you may email
-`security@hallboys.com` with the same information.
+If that page is unavailable, contact the repository owner privately.
+
+If the issue also exists in the original project, report it there too:
+https://github.com/hallboys/MCP4Acumatica/security/advisories/new
 
 ## Scope
 

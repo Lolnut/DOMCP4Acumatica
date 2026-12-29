@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import { Hono } from "hono";
@@ -244,7 +245,7 @@ function renderPage(slug: string, html: string): string {
       ${renderNav(slug)}
       <div class="links">
         <a href="/docs/admin">Admin Console</a>
-        <a href="https://github.com/hallboys/MCP4Acumatica" target="_blank">GitHub</a>
+        <a href="https://github.com/Lolnut/DOMCP4Acumatica" target="_blank">GitHub</a>
         <a href="/health">API Health</a>
         <a href="/mcp">MCP Endpoint</a>
       </div>

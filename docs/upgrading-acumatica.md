@@ -34,7 +34,7 @@ entities/fields).
 
 ## 2. Update `ACUMATICA_ENDPOINT_VERSION`
 
-- **Production (hallboys):** edit `wrangler.jsonc` `vars.ACUMATICA_ENDPOINT_VERSION`
+- **Production:** edit `wrangler.jsonc` `vars.ACUMATICA_ENDPOINT_VERSION`
   (the local copy is `skip-worktree`d) and `npx wrangler deploy`. Or change it in the
   Cloudflare dashboard (**Workers & Pages → mcp4acumatica → Settings → Variables and
   Secrets**) — Cloudflare redeploys on save.
@@ -121,8 +121,7 @@ Since 2026 R2 the Beacon download is a per-topic export too (one file per help t
 HTML field tables), split across several zips: the main help export (named
 `MarkdownReleaseNotes<release>` despite its content), a Form and Report Reference export,
 and the developer release notes. The two help exports overlap; merge them into one folder
-before ingesting. `hallboys/acumatica-docs` → `2026R2/CATALOG.md` records how that was
-done for 2026R2.
+before ingesting.
 
 **Building for a second worker.** When a separate worker serves another instance (for
 example a release sandbox ahead of an upgrade), build that release into its own folder

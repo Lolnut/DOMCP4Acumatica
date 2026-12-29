@@ -41,8 +41,8 @@ acumatica/gi-column-descriptions*.csv
 # out of git either way.
 .gi-work/
 
-# Acumatica documentation corpora — licensed material, never commit. The
-# canonical copy lives in the private hallboys/acumatica-docs repo;
+# Acumatica documentation corpora — licensed material, never commit. Keep the
+# canonical copy outside this repo;
 # .docs-source/ is the local staging folder the docs-index ingestion reads.
 Markdown*/
 .docs-source/
