@@ -224,8 +224,8 @@ test("a user can log in, list tools, and read a record with sensitive fields red
   assert.equal(init.serverInfo.name, "mcp4acumatica");
 
   const { tools } = await mcpResult(await mcp(accessToken, "tools/list"));
-  // 51 minus the 5 that need an index and the write tool, which is off.
-  assert.equal(tools.length, 45);
+  // 51 minus the 5 that need an index and the write and 3 inquiry tools, which are off.
+  assert.equal(tools.length, 42);
   assert.ok(tools.every((t: any) => typeof t.annotations?.readOnlyHint === "boolean"));
 
   const text = await callTool(accessToken, "acumatica_get_customer", { customerID: "C001" });
@@ -383,7 +383,48 @@ test("a write's field values are not in the audit log under tool_invocation", as
   assert.deepEqual(invocation.params, { payloadFields: "CustomerName" });
 });
 
+test("inquiry tools can't be listed, called or recommended unless turned on", async () => {
+  const names = ["acumatica_run_inquiry", "acumatica_list_generic_inquiries", "acumatica_describe_inquiry"];
+  const { accessToken } = await logIn();
+  const guidance = async () => {
+    const { tools } = await mcpResult(await mcp(accessToken, "tools/list"));
+    const search = (entityName: string) =>
+      callTool(accessToken, "acumatica_list_entities", { entityName, filterExpression: "VendorID eq 'V1'" });
+    return {
+      listed: names.filter((name) => tools.some((t: any) => t.name === name)),
+      texts: [
+        tools.find((t: any) => t.name === "acumatica_list_entities").description,
+        await search("PurchaseOrder"),
+        await search("StockItem"),
+      ],
+    };
+  };
+
+  const off = await guidance();
+  assert.deepEqual(off.listed, []);
+  assert.match(off.texts[1], /possibleFalseNegative/);
+  assert.match(off.texts[2], /filterNotApplicable/);
+  for (const text of off.texts) assert.doesNotMatch(text, /inquir/i);
+  const call = await mcp(accessToken, "tools/call", {
+    name: "acumatica_describe_inquiry",
+    arguments: { inquiryName: "Payroll" },
+  });
+  const refusal = await call.text();
+  assert.match(refusal, /disabled/);
+  assert.doesNotMatch(refusal, /98765/);
+
+  await stopServer();
+  await startServer({ ACUMATICA_GI_TOOLS: "true" });
+  const on = await guidance();
+  assert.deepEqual(on.listed, names);
+  for (const text of on.texts) assert.match(text, /acumatica_run_inquiry/);
+  await stopServer();
+  await startServer();
+});
+
 test("a cached inquiry sample is never shown to a user Acumatica refuses", async () => {
+  await stopServer();
+  await startServer({ ACUMATICA_GI_TOOLS: "true" });
   const alice = await logIn();
   assert.match(await callTool(alice.accessToken, "acumatica_describe_inquiry", { inquiryName: "Payroll" }), /98765/);
   acumatica.state.username = "bob";
@@ -398,6 +439,8 @@ test("a cached inquiry sample is never shown to a user Acumatica refuses", async
   const db = new DatabaseSync(join(dataDir, "app.db"), { readOnly: true });
   assert.equal(db.prepare("SELECT count(*) AS n FROM kv WHERE key LIKE 'cache:gi_schema:%'").get()!.n, 0);
   db.close();
+  await stopServer();
+  await startServer();
 });
 
 test("the consent page names who gets access and can't be framed", async () => {

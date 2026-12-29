@@ -64,6 +64,17 @@ export function annotationsFor(name: string, writerNames: ReadonlySet<string>): 
   return { title, readOnlyHint: true, openWorldHint: false };
 }
 
+/** Tools that read Generic Inquiries from Acumatica. Off unless ACUMATICA_GI_TOOLS is "true". */
+export const GI_TOOL_NAMES: readonly string[] = [
+  "acumatica_run_inquiry",
+  "acumatica_list_generic_inquiries",
+  "acumatica_describe_inquiry",
+];
+
+export function giToolsEnabled(value: string | undefined): boolean {
+  return value?.trim().toLowerCase() === "true";
+}
+
 /** Same truthiness rule runWriter() uses for the kill switch. */
 export function writesEnabled(value: string | undefined | null): boolean {
   return value?.trim().toLowerCase() === "true";

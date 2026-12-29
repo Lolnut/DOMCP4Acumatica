@@ -797,7 +797,7 @@ adminApp.get("/gi-alignment", (c) => {
           var data = await res.json();
           if (!res.ok) { box.innerHTML = '<div class="alert alert-error">' + esc(data.error || 'Failed') + '</div>'; return; }
           if (!data.builtAt) {
-            box.innerHTML = '<div class="alert alert-error">No GI registry is cached yet. It builds lazily on the next Generic-Inquiry tool call.</div>';
+            box.innerHTML = '<div class="alert alert-error">No GI registry is cached yet. It builds on the next Generic Inquiry tool call, which needs <code>ACUMATICA_GI_TOOLS</code> set to <code>true</code>.</div>';
             return;
           }
           if (!data.alignment) {

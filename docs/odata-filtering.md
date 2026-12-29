@@ -293,6 +293,9 @@ expand: "Details"
 
 ## Generic Inquiries use OData v4
 
+> The Generic Inquiry tools are off unless `ACUMATICA_GI_TOOLS` is `"true"`. While they are off, the
+> searches this page sends to a Generic Inquiry are not available.
+
 `acumatica_run_inquiry` goes to `/t/{tenant}/api/odata/gi`, which is an **OData v4** endpoint. Its
 parser errors are Microsoft.OData.Core wording (`An unknown function with name '...' was found`,
 `Could not find a property named '...' on type '...'`), distinct from the contract API's

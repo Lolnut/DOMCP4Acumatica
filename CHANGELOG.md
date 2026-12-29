@@ -8,6 +8,7 @@ prefix tracks the targeted Acumatica release, 2025 R2).
 ## [Unreleased]
 ### Changed
 - **The server runs as a Node.js container instead of on Cloudflare Workers.** `compose.yaml` starts the app and a Caddy proxy that handles HTTPS. Tokens, settings and OAuth clients are in SQLite, audit logs in daily files, and the optional indexes in a folder, all under `./data`. See `docs/self-hosting-guide.md`. Existing Cloudflare data is not migrated; users sign in again.
+- **The Generic Inquiry tools are off by default.** `acumatica_run_inquiry`, `acumatica_list_generic_inquiries` and `acumatica_describe_inquiry` are hidden and can't be called unless `ACUMATICA_GI_TOOLS` is `"true"`, and other tools stop recommending them. The `MCPAccess` login check is unchanged.
 - **`/mcp` is stateless.** Each request gets its own server object. The old `/sse` endpoint is gone.
 - Admin-console settings apply to the next request instead of the next session.
 - The GI registry is rebuilt when it goes stale, and one minute after a failed build, for as long as the process runs.

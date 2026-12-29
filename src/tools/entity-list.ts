@@ -1,7 +1,9 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import type { AppEnv } from "../types/acumatica";
+import { giToolsEnabled } from "./tool-annotations";
 import { AcumaticaClient, AcumaticaApiError, unwrapFields } from "../lib/acumatica-client";
 import { getConfig, parsePositiveIntConfig, validateStringArg } from "../lib/config";
 import { normalizeODataFilter } from "../lib/odata-filter";
@@ -145,13 +147,15 @@ export async function handleListEntities(
       const keyHint = info?.keyField
         ? `filter on the key field for a single record (filterExpression="${info.keyField} eq '<value>'", topN=1)`
         : `filter on the entity's key field for a single record (topN=1)`;
-      const giHint = `use a Generic Inquiry (acumatica_list_generic_inquiries to find one, then acumatica_run_inquiry) for a broad search`;
+      const broadSearchHint = giToolsEnabled(env.ACUMATICA_GI_TOOLS)
+        ? `use a Generic Inquiry (acumatica_list_generic_inquiries to find one, then acumatica_run_inquiry) for a broad search`
+        : `tell the user that a broad search on this field is not available`;
       const message =
         filterErrorKind === "child_collection"
-          ? `The filterExpression on entity '${entityName}' references a child-collection field, which the contract API cannot filter on. Instead, ${giHint}, or filter on a top-level field.`
+          ? `The filterExpression on entity '${entityName}' references a child-collection field, which the contract API cannot filter on. Instead, filter on a top-level field, or ${broadSearchHint}.`
           : `Entity '${entityName}' could not be server-side $filtered with this expression — Acumatica could not bind or optimize it ` +
             `(common causes: an unbound/computed/BQL-delegate field, a type mismatch, or an unknown field name; this includes CannotOptimizeException). ` +
-            `Verify field names and types with acumatica_describe_entity, ${keyHint}, or ${giHint}.`;
+            `Verify field names and types with acumatica_describe_entity, ${keyHint}, or ${broadSearchHint}.`;
       return {
         error: message,
         entity: entityName,
@@ -207,13 +211,16 @@ export async function handleListEntities(
     const keyedSuggestion = complexInfo.keyField
       ? `a keyed lookup (filterExpression="${complexInfo.keyField} eq '<value>'", topN=1)`
       : `a keyed lookup on the entity's key field (topN=1)`;
+    const broadSearchHint = giToolsEnabled(env.ACUMATICA_GI_TOOLS)
+      ? `use a Generic Inquiry (acumatica_list_generic_inquiries, then acumatica_run_inquiry) for the search`
+      : `tell the user that this search is not reliable`;
     return {
       results: [],
       possibleFalseNegative: true,
       warning:
         `0 rows returned, but '${entityName}' is a complex document entity that Acumatica often cannot server-side $filter on a non-key field — ` +
         `it may silently return an empty set instead of matching rows. This 0 may be a FALSE NEGATIVE; do NOT conclude that no matching record exists. ` +
-        `Verify with ${keyedSuggestion}, or use a Generic Inquiry (acumatica_list_generic_inquiries, then acumatica_run_inquiry) for the search.`,
+        `Verify with ${keyedSuggestion}, or ${broadSearchHint}.`,
     };
   }
 

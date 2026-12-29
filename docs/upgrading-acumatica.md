@@ -239,7 +239,8 @@ add/rename/deprecate entities or change field shapes:
 - `acumatica_describe_entity` on a couple of key entities (e.g. `Customer`, `SalesOrder`)
   → confirm fields resolve.
 - `acumatica_search_schema` for any new entities you expect from the release.
-- `acumatica_list_entities` + `acumatica_run_inquiry` smoke test (one filtered call each).
+- `acumatica_list_entities` + `acumatica_run_inquiry` smoke test (one filtered call each). Skip the
+  inquiry checks in this guide if `ACUMATICA_GI_TOOLS` is off.
 - If an entity was removed/renamed upstream, update its `GETTER_TOOLS` entry.
 - Re-verify the hardcoded **complex-document-entity list** in `src/lib/complex-entities.ts`
   (`PurchaseOrder`, `Shipment`, `PhysicalInventoryCount` + their key fields `OrderNbr`/`ShipmentNbr`).

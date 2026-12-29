@@ -1095,6 +1095,9 @@ export interface AppEnv {
   ACUMATICA_MAX_CONCURRENT?: string;
   ACUMATICA_MAX_PER_MINUTE?: string;
   ACUMATICA_RATE_LIMIT_QUEUE_WAIT_MS?: string;
+  // Generic Inquiries — set to "true" to offer the tools that list, describe
+  // and run them. Off by default. The canary GI login check doesn't use these.
+  ACUMATICA_GI_TOOLS?: string;
   // Generic Inquiries — set to "true" to request `$count=true` and report the
   // exact total when a result is truncated. Off by default: the 2025 R2 docs
   // list `$count` as unsupported on the GI-based OData interface.
@@ -1149,6 +1152,7 @@ export interface Env {
   ACUMATICA_MAX_CONCURRENT?: string;
   ACUMATICA_MAX_PER_MINUTE?: string;
   ACUMATICA_RATE_LIMIT_QUEUE_WAIT_MS?: string;
+  ACUMATICA_GI_TOOLS?: string;
   ACUMATICA_GI_COUNT?: string;
   ACUMATICA_GI_PARAMETERS?: string;
   // Host + tenant guard (src/lib/acumatica-target.ts). All optional; with

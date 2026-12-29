@@ -5,6 +5,11 @@ can run them on the user's behalf, but **not every GI belongs in front of an AI
 agent.** This page explains the three GI tools, *why* there is an opt-in exposure
 gate, how to decide which GIs to expose, and how to turn it on.
 
+> **Off by default.** The three GI tools are hidden and can't be called unless `.env` has
+> `ACUMATICA_GI_TOOLS='true'` (then run `docker compose up -d`). The `MCPAccess` login check works
+> either way. While they are off, broad searches on purchase orders, shipments and physical
+> inventory counts are not available. The rest of this page assumes the tools are on.
+
 > **TL;DR for operators:** Until you build the registry, the gate is **inactive** and the model
 > **cannot discover GIs** — `list_generic_inquiries` returns nothing (a user can still run a GI by
 > *exact name*). Build the registry (tag GIs `ExposedToMCP` via the `MCPGIs`/`MCPGIFields` feeds) so
@@ -106,7 +111,8 @@ The [`acumatica/`](../acumatica/) folder bundles everything to import — see
    lazily using whichever connected user's token is in hand (it holds only GI/field **metadata**,
    never business rows), so the feeds must be readable by the role. No service account, no scheduled
    job, no separate license.
-4. **Tag the GIs** you want the assistant to see — tick **Exposed to MCP** and write an **AI
+4. **Turn on the GI tools:** set `ACUMATICA_GI_TOOLS='true'` in `.env` and run `docker compose up -d`.
+5. **Tag the GIs** you want the assistant to see — tick **Exposed to MCP** and write an **AI
    Description** on each (and per-column AI Descriptions as desired) so the model knows what each GI
    is for.
 

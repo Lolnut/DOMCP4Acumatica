@@ -330,6 +330,8 @@ These examples show multi-step workflows where Claude chains multiple tools toge
 
 ## Generic Inquiries
 
+> These need the Generic Inquiry tools, which are off unless `ACUMATICA_GI_TOOLS` is `"true"`.
+
 ### Discover available GIs
 
 > "What Generic Inquiries are available in Acumatica?"

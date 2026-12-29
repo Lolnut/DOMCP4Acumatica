@@ -60,7 +60,7 @@ Tools and `src/lib/` use `AppEnv` (`src/types/acumatica.ts`), never `Env`. Inter
 **Data correctness**
 - The contract API is OData v3 (`substringof`); the GI endpoint is OData v4 (`contains`). Don't share filter guidance between them.
 - `substringof(...) eq true` silently returns nothing; `normalizeODataFilter()` strips the `eq true`.
-- PurchaseOrder, Shipment and PhysicalInventoryCount can't be filtered reliably on non-key fields. Use a GI.
+- PurchaseOrder, Shipment and PhysicalInventoryCount can't be filtered reliably on non-key fields. Only a GI can, if the GI tools are on.
 - An empty 2xx body is an error, not "no rows".
 - Field values arrive as `{value: X}`. Use `unwrapFields()` / `wrapFields()`. `unwrapFields()` drops `custom` fields on purpose.
 
@@ -76,6 +76,8 @@ Tools and `src/lib/` use `AppEnv` (`src/types/acumatica.ts`), never `Env`. Inter
 - Tests run in strip-only mode: modules under test can't use extensionless runtime imports or constructor parameter properties. Keep tested modules import-free, or import siblings with an explicit `.ts`. `src/lib/rate-limiter.ts` must have no runtime imports.
 
 ## GI Tool Gating & Registry
+
+The three GI tools (`GI_TOOL_NAMES`) are disabled unless `ACUMATICA_GI_TOOLS=true`. Text shown to the model must not recommend them while they are off. The `MCPAccess` login check doesn't use them. The rest of this section applies when they are on.
 
 A parameterized GI queried without its parameters returns wrong data with no error, so GIs are opt-in. With no registry, discovery returns nothing but a GI can still be run by exact name. With a registry, only GIs tagged `ExposedToMCP` are allowed. Parameterized GIs are refused unless `ACUMATICA_GI_PARAMETERS=true`. Setup: [docs/generic-inquiries.md](docs/generic-inquiries.md) and [acumatica/README.md](acumatica/README.md).
 
