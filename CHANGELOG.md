@@ -5,6 +5,25 @@ All notable changes to MCP4Acumatica are documented here. The format is based on
 semantic-ish versioning. Release tags use the form `25R2-<version>` (the `25R2`
 prefix tracks the targeted Acumatica release, 2025 R2).
 
+## [Unreleased]
+### Changed
+- **The server runs as a Node.js container instead of on Cloudflare Workers.** `compose.yaml` starts the app and a Caddy proxy that handles HTTPS. Tokens, settings and OAuth clients are in SQLite, audit logs in daily files, and the optional indexes in a folder, all under `./data`. See `docs/self-hosting-guide.md`. Existing Cloudflare data is not migrated; users sign in again.
+- **`/mcp` is stateless.** Each request gets its own server object. The old `/sse` endpoint is gone.
+- Admin-console settings apply to the next request instead of the next session.
+- The GI registry is rebuilt when it goes stale, and one minute after a failed build, for as long as the process runs.
+- Node.js 24 is required for development. `npm run test:e2e` runs the built server against a fake Acumatica.
+
+### Security
+- **Users that Acumatica can't identify no longer share a token.** If both identity lookups returned an error status, the user was stored as `unknown`, so a second such user replaced the first one's Acumatica token and both then acted as the second. Each now gets a unique name.
+- Client metadata URLs are fetched only over HTTPS and only from public IP addresses, without following redirects. Cloudflare used to enforce this.
+- The admin login lockout uses the address reported by our own proxy; client-supplied address headers are ignored.
+- Requests for a host other than `PUBLIC_URL`, bodies over 4 MB, and more than 60 client registrations an hour from one address are refused.
+- Pending logins, which hold a refresh token, are encrypted in the database.
+- Acumatica request parameters are scrubbed of SSN- and card-shaped values in `acumatica_http_call` log entries, as they already were in `tool_invocation`.
+
+### Removed
+- Cloudflare support: `wrangler.jsonc`, `setup.sh`, `install.sh`, the deploy button, Durable Objects, and the KV and R2 adapters.
+
 ## [0.57.0] - 2026-12-19
 ### Added
 - **Host/tenant guard for Acumatica sandbox copies (opt-in).** An Acumatica SaaS sandbox is a copy of the whole live site: it keeps the live tenant's name (usually `Production`), its Connected Application client ids and its users, and only the host differs. Four new optional settings let a deployment prove which site it may talk to: `ACUMATICA_PRODUCTION_HOST` (the live site's host; setting it turns the guard on), `ACUMATICA_ENVIRONMENT` (`production`, the default, or `sandbox`/`non-production`), `ACUMATICA_SANDBOX_HOSTS` (comma-separated exact hosts of sandbox copies) and `ACUMATICA_PRODUCTION_TENANT` (default `Production`). With the guard on, a production deployment must use the production host; a sandbox deployment must never use it, whatever the tenant, and may use the production tenant's name only on a listed sandbox host. Hosts are matched exactly (case, one trailing dot and the port ignored; no wildcards or subdomains). `ACUMATICA_URL` must be https with a host name (not an IP address) and no `user@` part, query or fragment; a client id's `@tenant` must match `ACUMATICA_TENANT`, and a sandbox deployment's client id must have one. Misconfiguration — a guard setting without `ACUMATICA_PRODUCTION_HOST`, a guard setting that is present but blank, a sandbox list naming the production host, a malformed host (including an empty label such as a second trailing dot) — is refused. Known limit: a tenant name containing a space can't be used while the guard is on.

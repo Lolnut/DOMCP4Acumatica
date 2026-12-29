@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import { z } from "zod";
@@ -129,16 +130,14 @@ export function writerParamsShape(_spec: WriterToolSpec): Record<string, z.ZodTy
  * 4. Field allowlist (top-level + nested) — rejects any key not allowed.
  * 5. Dry-run gate — returns a preview if confirm !== "true".
  * 6. wrapFields() — converts plain values to {value: X} before PUT.
- * 7. Mutation audit log — emitted for BOTH dry-run and committed, and forwarded
- *    to `auditSink` (when provided) so the DO can persist it to R2. Values are
+ * 7. Mutation audit log — written for BOTH dry-run and committed. Values are
  *    redacted using the same configured REDACT_PATTERNS/REDACT_SKIP as reads.
  */
 export async function runWriter(
   spec: WriterToolSpec,
   env: AppEnv,
   acumaticaUsername: string,
-  args: { payload: string; confirm?: string },
-  auditSink?: (entry: Record<string, unknown>) => void
+  args: { payload: string; confirm?: string }
 ): Promise<unknown> {
   // 1. Kill-switch
   const writesEnabled = await getConfig(env.store, "writes_enabled", env.ACUMATICA_WRITES_ENABLED);
@@ -162,7 +161,7 @@ export async function runWriter(
   const isDryRun = args.confirm !== "true";
 
   // Redact field values for logging using the same admin-configured patterns
-  // as read responses (KV override with env-var fallback), so REDACT_PATTERNS /
+  // as read responses (stored setting, else environment variable), so REDACT_PATTERNS /
   // REDACT_SKIP apply to the audit trail too. Used for BOTH the mutation log
   // and the http-call `params` (so PII never lands unredacted in tail logs).
   const redactPatterns = await getConfig(env.store, "redact_patterns", env.REDACT_PATTERNS);
@@ -171,16 +170,14 @@ export async function runWriter(
 
   // 5. Dry-run gate
   if (isDryRun) {
-    auditSink?.(
-      logMutation({
-        timestamp: new Date().toISOString(),
-        tool: spec.name,
-        acumaticaUsername,
-        entity: spec.entity,
-        fields: redactedForLog as Record<string, unknown>,
-        dryRun: true,
-      })
-    );
+    logMutation({
+      timestamp: new Date().toISOString(),
+      tool: spec.name,
+      acumaticaUsername,
+      entity: spec.entity,
+      fields: redactedForLog as Record<string, unknown>,
+      dryRun: true,
+    });
     return {
       dryRun: true,
       willWrite: wrapFields(payloadObj),
@@ -209,17 +206,15 @@ export async function runWriter(
   const recordKey = (resultObj?.[keyField] as string) ?? undefined;
 
   // 7. Mutation audit log
-  auditSink?.(
-    logMutation({
-      timestamp: new Date().toISOString(),
-      tool: spec.name,
-      acumaticaUsername,
-      entity: spec.entity,
-      recordKey,
-      fields: redactedForLog as Record<string, unknown>,
-      dryRun: false,
-    })
-  );
+  logMutation({
+    timestamp: new Date().toISOString(),
+    tool: spec.name,
+    acumaticaUsername,
+    entity: spec.entity,
+    recordKey,
+    fields: redactedForLog as Record<string, unknown>,
+    dryRun: false,
+  });
 
   return {
     action: "upsert",

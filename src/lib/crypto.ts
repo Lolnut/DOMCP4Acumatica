@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -19,14 +20,14 @@ function b64encode(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes));
 }
 
-function b64decode(s: string): Uint8Array {
+function b64decode(s: string): Uint8Array<ArrayBuffer> {
   const bin = atob(s);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
 
-function hexToBytes(hex: string): Uint8Array {
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
   if (hex.length % 2 !== 0) throw new Error("hex length must be even");
   const out = new Uint8Array(hex.length / 2);
   for (let i = 0; i < out.length; i++) {

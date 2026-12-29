@@ -1,11 +1,11 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
  * Platform-agnostic key-value store interface.
  *
- * Cloudflare Workers: implemented by CloudflareKVStore (wraps KVNamespace).
- * Node.js self-hosted: implement with Redis, SQLite, or an in-memory Map.
+ * Implemented by SqliteStore (src/platform/sqlite-store.ts).
  *
  * This interface covers the subset of KV operations used by the MCP server:
  * token storage, config overrides, metadata caching, and cache clearing.

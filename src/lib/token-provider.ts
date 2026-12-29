@@ -1,14 +1,12 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
  * Result of resolving an Acumatica access token for a user.
  *
- * Returned as a discriminated value rather than thrown so it survives a
- * Durable Object RPC boundary intact (a custom Error class would be flattened
- * to a generic Error when serialized across the RPC, losing the
- * transient-vs-permanent distinction). `getAcumaticaTokenForUser()` maps this
- * back into a return value / `ReauthRequiredError` / plain `Error`.
+ * `getAcumaticaTokenForUser()` maps this to a return value,
+ * `ReauthRequiredError`, or a plain `Error`.
  */
 export type TokenResult =
   | { status: "ok"; accessToken: string }
@@ -23,12 +21,14 @@ export type TokenResult =
  * Serializes Acumatica token retrieval/refresh per user so concurrent MCP
  * sessions never race on IdentityServer's rotate-on-use refresh tokens.
  *
- * Cloudflare implementation routes through a per-user Durable Object
- * (`TokenManager`), which is the single, globally-consistent owner of a user's
- * token. A self-hosted adapter would implement this with a distributed lock
- * (e.g. Redis SETNX) around the same resolve logic.
+ * Implemented by LocalTokenManager (in-process lock, one server process).
  */
 export interface ITokenProvider {
   /** Return a valid access token for the user, refreshing if necessary. */
   getAccessToken(username: string): Promise<TokenResult>;
+}
+
+/** Token access for the login flow, which also saves new tokens. */
+export interface ITokenManager extends ITokenProvider {
+  setToken(username: string, stored: import("../types/acumatica").StoredToken): Promise<void>;
 }

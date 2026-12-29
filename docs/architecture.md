@@ -4,87 +4,44 @@ Detailed architecture documentation for the MCP4Acumatica.
 
 ## Overview
 
-The MCP4Acumatica is a remote [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that runs on [Cloudflare Workers](https://workers.cloudflare.com). It connects AI assistants (Claude, or any MCP-compatible client) to an [Acumatica ERP](https://www.acumatica.com) 2025 R2 instance via the contract-based REST API.
+The MCP4Acumatica is a remote [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that runs as a single Node.js process in Docker, behind a Caddy proxy that handles HTTPS. It connects AI assistants (Claude, or any MCP-compatible client) to an [Acumatica ERP](https://www.acumatica.com) 2025 R2 instance via the contract-based REST API.
 
 ```
-┌─────────────────────┐
-│  Claude / MCP Client│
-│  (claude.ai, CLI,   │
-│   Desktop, API)     │
-└─────────┬───────────┘
-          │ MCP over streamable-http
-          │ (Bearer token auth)
-          ▼
-┌───────────────────────────────────────────────────────────┐
-│  Cloudflare Worker                                          │
-│                                                             │
-│  ┌────────────────────────────────┐                        │
-│  │  OAuthProvider                 │  OAuth 2.1 AS for the   │
-│  │  (@cloudflare/workers-oauth-   │  MCP client.            │
-│  │   provider)                    │  /authorize /callback   │
-│  │  CIMD (preferred) + DCR        │  /token /register       │
-│  └────────────────────────────────┘                        │
-│                                                             │
-│  ┌────────────────────────────────┐  ┌──────────────────┐  │
-│  │  Hono App (defaultHandler)     │  │  Docs / Admin     │  │
-│  │  AcumaticaAuthHandler          │  │  /docs            │  │
-│  │  /authorize → Acumatica login  │  │  /docs/admin      │  │
-│  │  /callback  → token exchange   │  │  (log viewer,     │  │
-│  │              + access gate     │  │   settings,       │  │
-│  │  /consent   → AI data consent  │  │   preflight)      │  │
-│  │  /health  /  (landing)         │  └──────────────────┘  │
-│  └────────────────────────────────┘                        │
-│                                                             │
-│  ┌────────────────────────────────┐                        │
-│  │  McpAgent Durable Object       │  apiHandler.           │
-│  │  AcumaticaMcpServer            │  One instance          │
-│  │  (binding MCP_OBJECT)          │  per MCP session.      │
-│  │  /mcp  /sse                    │  49 tools reg'd in     │
-│  │                                │  init(); scheduled     │
-│  │                                │  log buffer → R2.      │
-│  └───┬───────────────────────┬────┘                        │
-│      │ token get/refresh      │                            │
-│      ▼                        │                            │
-│  ┌────────────────────────┐   │                            │
-│  │  TokenManager DO       │   │  One instance per USER     │
-│  │  (binding TOKEN_MANAGER)│  │  (idFromName(username)).   │
-│  │  serializes per-user   │   │  Authoritative token copy; │
-│  │  refresh-token rotation│   │  KV = write-through backup.│
-│  └───────────┬────────────┘   │                            │
-│              │                 │                           │
-│  ┌───────────┴─────────────────┴──────────────┐            │
-│  │  KV (TOKEN_STORE / OAUTH_KV — one namespace)│            │
-│  │  user tokens · OAuth state · cache · config │            │
-│  ├─────────────────────────────────────────────┤           │
-│  │  R2                                         │            │
-│  │  mcp4acumatica_logs  (audit logs / Logpush) │            │
-│  │  INDEX_STORE         (schema-knowledge idx) │            │
-│  └─────────────────────────────────────────────┘           │
-└───────────────┬─────────────────────────┬───────────────────┘
-                │ Contract REST            │ OData
-                │ (Bearer token)           │ (access gate +
-                ▼                          ▼  GI tools)
-┌─────────────────────────────────────────────────────────────┐
-│  Acumatica 25R2 SaaS Instance                                │
-│  Contract-Based REST API   /entity/{endpoint}/{version}/...  │
-│    (endpoint defaults to Default; version = 25.200.001)      │
-│  OData GI endpoint         /t/{tenant}/api/odata/gi/...       │
-│                                                              │
-│  Per-user access based on the user's Acumatica role          │
-└──────────────────────────────────────────────────────────────┘
+Claude / MCP client
+   │  MCP over streamable HTTP, bearer token
+   ▼
+Caddy (TLS, body-size limit)
+   │
+   ▼
+Node server (src/server.ts → src/app.ts)
+   │   host check, client IP, registration limit
+   ├─ OAuthProvider        /authorize /token /register, checks tokens on /mcp
+   ├─ AcumaticaAuthHandler /callback (login + access gate), /consent, /health, /docs, /docs/admin
+   └─ AcumaticaMcpServer   /mcp, a new instance per request
+        └─ AcumaticaClient ── LocalTokenManager (one refresh at a time per user)
+   │
+   ├─ data/app.db   SQLite: user tokens, OAuth state and clients, cache, settings
+   ├─ data/logs/    audit log, one NDJSON file per day
+   └─ data/index/   optional schema and documentation indexes (read-only)
+   │
+   ▼  per-user bearer token
+Acumatica 25R2
+   ├─ Contract-based REST API   /entity/{endpoint}/{version}/...
+   └─ OData inquiries           /t/{tenant}/api/odata/gi/...
 ```
 
 ## Components
 
 ### 1. OAuthProvider
 
-The `@cloudflare/workers-oauth-provider` package wraps the entire Cloudflare Worker. It acts as an **OAuth 2.1 Authorization Server** for MCP clients (Claude), providing:
+The `@cloudflare/workers-oauth-provider` package wraps every route. It is written for Cloudflare Workers; `scripts/build.mjs` bundles it for Node. It acts as an **OAuth 2.1 Authorization Server** for MCP clients (Claude), providing:
 
+- **Client ID Metadata Documents (CIMD)** -- a client such as Claude identifies itself with a URL that the server fetches. `src/platform/guarded-fetch.ts` makes that request: HTTPS only, no redirects, and only to public IP addresses
 - **Dynamic Client Registration (DCR)** at `/register` -- MCP clients register automatically
 - **Token issuance** at `/token` -- issues Bearer tokens for MCP sessions
 - **Authorization** at `/authorize` -- redirects to the Acumatica login
 
-This layer is transparent to the MCP tools. By the time a request reaches the McpAgent, it already has a valid, authenticated session.
+This layer is transparent to the MCP tools. By the time a request reaches the MCP server, its bearer token has been checked.
 
 ### 2. AcumaticaAuthHandler (Hono App)
 
@@ -93,52 +50,50 @@ A [Hono](https://hono.dev) application that handles the Acumatica OAuth 2.0 auth
 1. **`/authorize`** -- Builds the Acumatica OAuth authorization URL with `scope=api openid profile email offline_access` and redirects the user to Acumatica's login page
 2. **`/callback`** -- Receives the authorization code from Acumatica, exchanges it for access + refresh tokens, identifies the user via OIDC userinfo, performs the **access gate check** (see below), and redirects to the consent page
 3. **`/consent`** (GET) -- Displays the **consent interstitial** page explaining AI data processing, audit logging, and field redaction
-4. **`/consent`** (POST) -- User acknowledges the consent; tokens are stored in KV and the MCP OAuth flow completes
+4. **`/consent`** (POST) -- User acknowledges the consent; tokens are stored and the MCP OAuth flow completes
 5. **`/health`** -- Returns server status
 6. **`/`** -- Landing page
 
-### 3. McpAgent Durable Object (AcumaticaMcpServer)
+### 3. AcumaticaMcpServer and LocalTokenManager
 
-A [Durable Object](https://developers.cloudflare.com/durable-objects/) that extends `McpAgent` from the `agents` SDK. Each MCP session gets its own DO instance with:
+The MCP endpoint is stateless: `src/app.ts` creates an `AcumaticaMcpServer` (`src/mcp-server.ts`) and a transport for each request, so there are no sessions to lose on a restart.
 
-- **`init()`** -- Registers all 49 tools with the MCP server
-- **`callTool()`** -- Wrapper that catches errors and returns MCP-formatted responses
-- **`this.props.acumaticaUsername`** -- The authenticated user's Acumatica username, set during the OAuth callback
+- **`init()`** -- Registers the tools and reads the current settings
+- **`callTool()`** -- Wrapper that logs, redacts, and turns errors into MCP responses
+- **`props.acumaticaUsername`** -- The authenticated user's Acumatica username, set during the OAuth callback
 
-The DO binding must be named `MCP_OBJECT` (required by the `agents` SDK's `McpAgent.serve()`).
-
-A second Durable Object, **`TokenManager`** (binding `TOKEN_MANAGER`), owns each user's Acumatica token. It is keyed by `idFromName(username)`, so there is exactly one instance per user globally and all of a user's concurrent sessions share it. This serializes token refresh: IdentityServer rotates the refresh token on every use, and without a single owner two sessions could POST the same refresh token concurrently — one wins, the other gets a `4xx` and is wrongly treated as dead. Routing all refreshes through the per-user DO makes that race impossible. The DO's storage is the authoritative token copy; KV is a write-through backup.
+`LocalTokenManager` (`src/platform/local-token-manager.ts`) owns each user's Acumatica token. IdentityServer rotates the refresh token on every use, so two simultaneous refreshes would make one fail and log the user out. The token manager lets concurrent calls for a user share one refresh. The lock is in memory, which is why **only one server process may use a data folder**.
 
 ### 4. AcumaticaClient
 
 HTTP client for the Acumatica contract-based REST API. Features:
 
-- **Per-user tokens** -- Fetches the user's token from the platform store (`AppEnv.store`) on each request
+- **Per-user tokens** -- Gets the user's token from the token manager on each request
 - **Automatic retry on 401** -- If a token expires mid-request, fetches a fresh token and retries once
 - **Rate limiting** -- Enforced via `withRateLimit()` wrapper (default 3 concurrent, 40/min per user; both configurable from the admin console)
 - **Audit logging** -- Every API call is logged with tool name, endpoint, status code, and duration
 - **Friendly error messages** -- HTTP errors are translated to human-readable messages
 
-### 5. KV Namespaces
+### 5. Database
 
-> **Note:** Tool handlers and shared libraries access storage through the `IKeyValueStore` abstraction (`AppEnv.store`), not raw `KVNamespace`. On Cloudflare, this is backed by KV via `CloudflareKVStore`. The raw KV bindings below are used directly only by the auth handler and admin handler (which are Cloudflare-specific infrastructure).
+One SQLite table of keys and values with optional expiry (`src/platform/sqlite-store.ts`), reached through `IKeyValueStore`.
 
-Both bindings point to the same physical KV namespace (one namespace, two bindings).
-
-| Binding | Purpose | Key Pattern | TTL |
-|---------|---------|-------------|-----|
-| `TOKEN_STORE` | Per-user Acumatica OAuth tokens | `user_token:{username}` | None (refreshed on expiry) |
-| `TOKEN_STORE` | Temporary OAuth state during login flow | `acumatica_state:{state}` | 10 minutes |
-| `TOKEN_STORE` | Pending consent data during login flow | `consent:{id}` | 5 minutes |
-| `TOKEN_STORE` | Cached metadata (entity schemas, GI lists) | `cache:{key}` | 1–24 hours |
-| `OAUTH_KV` | Used internally by `@cloudflare/workers-oauth-provider` for client registrations and authorization codes | Managed by library | Managed by library |
+| Purpose | Key Pattern | TTL |
+|---------|-------------|-----|
+| Per-user Acumatica OAuth tokens (refresh token encrypted) | `user_token:{username}` | 30 days from last refresh |
+| Temporary OAuth state during login flow | `acumatica_state:{state}` | 10 minutes |
+| Pending consent data during login flow (encrypted) | `consent:{id}` | 5 minutes |
+| Cached metadata (entity schemas, GI lists) | `cache:{key}` | 1–24 hours |
+| Settings changed in the admin console | `config:{key}` | None |
+| Admin sessions and failed logins | `admin_session:{id}`, `admin_login_fail:{ip}` | 24 hours / 15 minutes |
+| MCP clients, grants and tokens, kept by `@cloudflare/workers-oauth-provider` | `client:`, `grant:`, `token:` | Managed by library |
 
 ---
 
 ## OAuth Flow
 
 ```
-MCP Client (Claude)                Worker                      Acumatica
+MCP Client (Claude)                Server                      Acumatica
        │                             │                             │
        │  1. Connect to /mcp         │                             │
        │──────────────────────────>  │                             │
@@ -180,7 +135,7 @@ MCP Client (Claude)                Worker                      Acumatica
        │                             │                             │
        │     User acknowledges       │                             │
        │──────────────────────────>  │                             │
-       │                             │  12. Store token in KV      │
+       │                             │  12. Store token            │
        │                             │  13. Complete OAuth flow    │
        │  <── MCP session active ────│                             │
        │                             │                             │
@@ -208,7 +163,7 @@ MCP Client (Claude)                Worker                      Acumatica
 ### Authentication
 
 1. **MCP clients** authenticate via OAuth 2.1 (DCR + authorization code flow)
-2. **The Worker** authenticates with Acumatica via per-user OAuth tokens
+2. **The server** authenticates with Acumatica via per-user OAuth tokens
 3. **Users** log in with their Acumatica credentials (or SSO configured on the Acumatica instance)
 
 ### Authorization & Access Control
@@ -251,8 +206,8 @@ The user must click "I Understand -- Continue" to proceed. Consent acknowledgmen
 
 - **Read-only** -- All 38 entity tools are read-only `GET` requests. No data is created, modified, or deleted.
 - **Per-user isolation** -- Each user's token is stored separately. Users cannot access other users' tokens.
-- **No credential storage** -- The server never stores passwords. Only OAuth tokens (access + refresh) are stored in KV.
-- **Token encryption** -- OAuth state is encrypted with `COOKIE_ENCRYPTION_KEY`
+- **No credential storage** -- The server never stores passwords. Only OAuth tokens (access + refresh) are stored.
+- **Token encryption** -- Refresh tokens and pending logins are encrypted with `COOKIE_ENCRYPTION_KEY` before being stored. Acumatica access tokens are stored readable and last about an hour, so the data folder and its backups must be kept private
 - **Sensitive field redaction** -- Tool responses are automatically scanned for sensitive field names before data is returned to the AI model. See Sensitive Field Redaction below.
 
 ### Sensitive Field Redaction
@@ -281,7 +236,7 @@ One consequence operators should be aware of: a filter can be used as a blind-en
 
 ### Audit Logging
 
-All tool invocations and security events are logged as structured JSON via `console.log` (viewable with `npx wrangler tail`). The log types emitted:
+All tool invocations and security events are logged as structured JSON, both to standard output (`docker compose logs app`) and to a daily file in `data/logs/`. Each entry is written before the call returns. The log types emitted:
 
 | Log Type | Events | Key Fields |
 |----------|--------|------------|
@@ -290,22 +245,24 @@ All tool invocations and security events are logged as structured JSON via `cons
 | `auth_event` | `login_success`, `login_denied`, `consent_accepted` | eventType, username, reason (if denied) |
 | `field_redaction` | When sensitive fields are redacted from a response | tool, username, redactedFields, redactedCount |
 | `rate_limit_hit` | When a per-user rate limit rejects a request | tool, username, limit, limitValue, retryAfterSeconds, waitedMs |
+| `tool_error` | When a tool call fails | tool, error |
+| `admin_action` | Privileged admin-console actions | action |
 | `write_mutation` | Every write attempt, including dry-run previews | tool, username, entity, recordKey, fields, dryRun |
 
 ### Rate Limiting
 
-Multiple safeguards protect the Acumatica instance. All are runtime-configurable from the admin console (`/docs/admin/settings`) — no redeploy needed; changes apply when the next Durable Object instance starts.
+Multiple safeguards protect the Acumatica instance. All are runtime-configurable from the admin console (`/docs/admin/settings`) — changes apply to the next request.
 
 | Limit | Default | Scope | Setting |
 |-------|---------|-------|---------|
-| Concurrent requests | 3 | Per user, per isolate | Max Concurrent Requests Per User |
-| Requests per minute | 40 | Per user (KV-backed) | Max Requests Per Minute Per User |
+| Concurrent requests | 3 | Per user | Max Concurrent Requests Per User |
+| Requests per minute | 40 | Per user | Max Requests Per Minute Per User |
 | Concurrency queue wait | 2000 ms | Per request | Concurrency Queue Wait (ms) |
 | Max records per query (`$top`) | 1000 | Per request | Max Records Per Query |
 
 The unit counted is an **HTTP call to Acumatica**, not a tool invocation — one tool call can make several (e.g. a retry after a 401, or a `$metadata` fetch).
 
-**Concurrency is per-isolate.** The slot map lives in isolate memory, so a user with sessions on several isolates can exceed the cap in aggregate. The per-minute bucket is in KV and therefore survives isolate/DO recycling — a client can't reset it by reconnecting.
+The per-minute count is stored in the database, so a client can't reset it by reconnecting.
 
 **Bounded wait instead of instant rejection.** A model firing several tool calls at once is the normal case, not abuse, and a typical Acumatica round-trip finishes well under a second. So a request that finds every slot busy waits up to `queueWaitMs` (default 2 s, polled every 50 ms) for one to free before being rejected. Set the wait to `0` to restore the pre-0.41.0 reject-immediately behavior.
 
@@ -328,7 +285,7 @@ Rather than a bare error string — which a model tends to answer by retrying in
 
 `retryAfterSeconds` is exact for the per-minute limit: bucket keys are per calendar minute, so the wait is the time to the next minute boundary and never exceeds 60 s.
 
-Every rejection is also logged as its own `rate_limit_hit` event (username, tool, which cap, its configured value, `retryAfterSeconds`, and `waitedMs` for concurrency) and persisted to R2, so throttling is visible in the admin log viewer separately from genuine Acumatica failures — which is the data you need to tell "the caps are too tight" from "one client is looping."
+Every rejection is also logged as its own `rate_limit_hit` event (username, tool, which cap, its configured value, `retryAfterSeconds`, and `waitedMs` for concurrency) and kept in the audit log, so throttling is visible in the admin log viewer separately from genuine Acumatica failures — which is the data you need to tell "the caps are too tight" from "one client is looping."
 
 ### Pagination Refusal Semantics
 
@@ -349,29 +306,19 @@ This turns the "don't paginate" rule into a semantic contract the model can read
 
 ### Admin Console
 
-A web-based admin interface at `/docs/admin` for managing the MCP server without the wrangler CLI.
+A web-based admin interface at `/docs/admin` for managing the MCP server.
 
-- **Authentication:** `ADMIN_SECRET` env var (set via `wrangler secret put`). HMAC-signed session cookie (24h expiry), signed with `COOKIE_ENCRYPTION_KEY`. No KV session storage needed.
-- **Settings page** (`/docs/admin/settings`): View and edit runtime config (redaction patterns, max records). Values stored in KV with `config:` prefix. KV overrides take precedence over env vars. Changes take effect when the next DO instance starts.
-- **Log viewer** (`/docs/admin/logs`): Browse logs from R2 (Logpush). Filter by date range, log type, username, and tool name. Expandable rows show full JSON payload.
+- **Authentication:** `ADMIN_SECRET` in `.env`; without it the console is off. Signed session cookie (24h expiry). Five wrong passwords lock out an IP address for 15 minutes.
+- **Settings page** (`/docs/admin/settings`): View and edit runtime config (redaction patterns, max records). Stored values take precedence over environment variables and apply to the next request.
+- **Log viewer** (`/docs/admin/logs`): Browse the audit log. Filter by date range, log type, username, and tool name. Expandable rows show full JSON payload.
 
-### Long-Term Log Retention (R2 + Logpush)
+### Log Retention
 
-Cloudflare Logpush captures Workers Trace Events and writes NDJSON files to an R2 bucket for permanent retention.
+Audit logs are kept forever by default. Set `AUDIT_LOG_RETENTION_DAYS` to delete older daily files.
 
-- **Setup:** `logpush: true` in `wrangler.jsonc` + Logpush job configured in Cloudflare dashboard
-- **R2 bucket:** `mcp4acumatica-logs` (binding: `mcp4acumatica_logs`)
-- **Format:** Gzipped NDJSON. Our structured `console.log()` output is nested inside Logpush's `Logs[].Message[]` array.
-- **Querying:** The admin log viewer lists R2 objects by upload date, reads and decompresses them, extracts our structured log entries, and applies filters.
+### Runtime Config
 
-### Runtime Config (KV-Backed)
-
-Settings can be changed without redeploying via the admin console or direct KV writes.
-
-- Config keys stored in KV with `config:` prefix (e.g., `config:acumatica_max_records`)
-- `getConfig(store, key, envFallback)` reads KV first, falls back to env var
-- The DO reads config in `init()` and stores resolved values as instance properties
-- Changes take effect when the DO instance recycles (idle eviction, typically within minutes)
+`getConfig(store, key, envFallback)` reads the stored setting (`config:` prefix) first, then the environment variable. Settings are read on every MCP request.
 
 ---
 
@@ -402,12 +349,12 @@ A seat is bound to the access token and freed when that token expires — **defa
 Consequences:
 
 - **Concurrent seats consumed ≈ distinct users active within any rolling ~1-hour window** — *not* per request, and *not* all-time enrolled users. An idle user's seat is reclaimed within ~1 hour of their last token issuance.
-- **Token refresh** (the access token rotates roughly hourly, serialized per user by the `TokenManager` DO) issues a *new* access token and therefore a new session; the prior token's session auto-closes at its own expiry, so a user may briefly hold two seats around the refresh boundary.
+- **Token refresh** (the access token rotates roughly hourly, serialized per user by `LocalTokenManager`) issues a *new* access token and therefore a new session; the prior token's session auto-closes at its own expiry, so a user may briefly hold two seats around the refresh boundary.
 - A separate **UI idle-session timeout** (default 60 min; configurable on the Security Preferences form in 2023 R1+, via `web.config` or a SaaS support ticket otherwise) also exists, but for `api`-scope OAuth the **access-token lifetime is the governing clock**.
 
 ### Throughput vs. the per-user rate limiter
 
-The per-user rate limiter (see **Rate Limiting** above) caps each user at **3 concurrent / 40-per-minute by default** — it is *not* aware of the instance-wide ceiling, and raising the caps from the admin console raises the aggregate load correspondingly. Several simultaneously-active users aggregate past a small-tier throttle (e.g. 6 concurrent / 50-per-minute); Acumatica then queues and delays (rarely declines), which surfaces to the model as the `429` "rate limit exceeded" friendly error. If `429`s show up in `do-logs`, the gap to close is an instance-wide shared counter (mirroring the existing per-minute KV bucket) so the server backs off *before* Acumatica starts queuing — deferred until the logs show it's needed, since coordinating it across isolates adds complexity.
+The per-user rate limiter (see **Rate Limiting** above) caps each user at **3 concurrent / 40-per-minute by default** — it is *not* aware of the instance-wide ceiling, and raising the caps from the admin console raises the aggregate load correspondingly. Several simultaneously-active users aggregate past a small-tier throttle (e.g. 6 concurrent / 50-per-minute); Acumatica then queues and delays (rarely declines), which surfaces to the model as the `429` "rate limit exceeded" friendly error. If `429`s show up in the audit log, the gap to close is a counter shared by all users, so the server backs off *before* Acumatica starts queuing.
 
 ---
 
@@ -447,7 +394,7 @@ AcumaticaClient.get()
        ├── getAcumaticaTokenForUser() from store
        ├── fetch() to Acumatica API
        ├── Retry on 401
-       ├── logToolInvocation() audit log
+       ├── logHttpCall() audit log
        └── Return JSON
        │
        ▼
@@ -480,8 +427,10 @@ Complex types (`z.record()`, `z.unknown()`, `z.number()`) cause MCP SDK JSON Sch
 
 ```
 src/
-├── index.ts                       # Entry point: OAuthProvider + McpAgent DO; re-exports TokenManager
-├── token-manager.ts               # TokenManager DO — per-user token-refresh serializer
+├── server.ts                      # Entry point: settings, storage, HTTP server, shutdown
+├── app.ts                         # Request → Response: host check, OAuthProvider, /mcp
+├── server-config.ts               # Reads and checks environment variables
+├── mcp-server.ts                  # AcumaticaMcpServer: tool registration, callTool
 ├── admin/
 │   └── admin-handler.ts           # Admin console: auth, settings, log viewer, preflight
 ├── auth/
@@ -494,22 +443,26 @@ src/
 │   ├── acumatica-target.ts        # Host/tenant guard; acumaticaFetch() for every Acumatica request
 │   ├── odata-filter.ts            # normalizeODataFilter()
 │   ├── gi-registry.ts             # GI gate + curated-schema assembly (pure leaf)
-│   ├── gi-registry-build.ts       # getGiRegistry() — lazy registry build + KV cache
+│   ├── gi-registry-build.ts       # getGiRegistry() — lazy registry build + cache
 │   ├── gi-rows.ts                 # cleanGiRow/cleanGiRows
 │   ├── complex-entities.ts        # complex-entity list + getFilterErrorKind()
-│   ├── config.ts                  # KV-backed runtime config (via IKeyValueStore)
+│   ├── config.ts                  # Stored runtime config (via IKeyValueStore)
 │   ├── kv-store.ts                # IKeyValueStore interface
-│   ├── token-provider.ts          # ITokenProvider interface + TokenResult
-│   ├── metadata-cache.ts          # KV-backed cache (via IKeyValueStore)
+│   ├── token-provider.ts          # ITokenProvider / ITokenManager interfaces
+│   ├── metadata-cache.ts          # Metadata cache (via IKeyValueStore)
 │   ├── blob-store.ts / index-store.ts / schema-search.ts  # schema-knowledge index access
 │   ├── rate-limiter.ts            # Concurrent + per-minute rate limits (configurable)
 │   ├── preflight.ts               # Config diagnostics (admin page + /callback mapping)
+│   ├── audit-log.ts               # IAuditLog interface
 │   ├── logger.ts                  # Structured JSON audit logging
 │   └── redact.ts                  # Pattern-based sensitive-field redaction
 ├── platform/
-│   ├── cloudflare-kv-store.ts     # CF adapter for IKeyValueStore
-│   ├── cloudflare-r2-blob-store.ts # CF adapter for IBlobStore (index bucket)
-│   └── do-token-provider.ts       # DOTokenProvider — ITokenProvider over TokenManager
+│   ├── sqlite-store.ts            # IKeyValueStore over node:sqlite; storage for OAuthProvider
+│   ├── file-audit-log.ts          # IAuditLog as daily NDJSON files
+│   ├── file-blob-store.ts         # IBlobStore over data/index
+│   ├── local-token-manager.ts     # One Acumatica token refresh at a time per user
+│   ├── guarded-fetch.ts           # Public-addresses-only fetch for client metadata
+│   └── workers-runtime.ts         # Stand-in for `cloudflare:workers`
 ├── tools/                         # Registry-driven getters + utility + schema-knowledge handlers
 │   ├── getter-registry.ts         # 38 per-entity acumatica_get_* tools as data + runGetter
 │   ├── getter-errors.ts           # endpointAware404Message()
@@ -532,73 +485,20 @@ docs/                              # Markdown docs served at /docs (tool-referen
 
 ## Deployment
 
-### Infrastructure
-
-| Component | Service |
+| Component | Provided by |
 |-----------|---------|
-| Compute | Cloudflare Workers |
-| State | Durable Objects — `MCP_OBJECT` (per session) + `TOKEN_MANAGER` (per user) |
-| Storage | Cloudflare KV (tokens, OAuth state, cache, config) + R2 (audit logs, schema index) |
-| DNS/TLS | Cloudflare (automatic) |
+| Compute | One Node.js container (`Dockerfile`, `compose.yaml`) |
+| TLS | Caddy container (`Caddyfile`), automatic certificates |
+| Storage | `./data` on the host |
+| Settings and secrets | `.env` |
 
-### Configuration
-
-| Type | Location | Example |
-|------|----------|---------|
-| Environment variables | `wrangler.jsonc` `vars` | `ACUMATICA_URL`, `ACUMATICA_ENDPOINT_VERSION` |
-| Secrets | `wrangler secret put` | `ACUMATICA_CLIENT_ID`, `ACUMATICA_CLIENT_SECRET`, `COOKIE_ENCRYPTION_KEY` |
-| KV bindings | `wrangler.jsonc` `kv_namespaces` | `TOKEN_STORE`, `OAUTH_KV` (same namespace) |
-| DO bindings | `wrangler.jsonc` `durable_objects` | `MCP_OBJECT` (must be this name), `TOKEN_MANAGER` |
-
-### Deploy Command
-
-```bash
-npx wrangler deploy
-```
+See the [Deployment Guide](self-hosting-guide.md).
 
 ---
 
-## Storage Abstraction Layer
+## Platform Boundary
 
-The MCP server uses a platform-agnostic storage interface to decouple tool handlers from Cloudflare-specific APIs, enabling future self-hosted deployments on Node.js or other platforms.
-
-### IKeyValueStore Interface
-
-Defined in `src/lib/kv-store.ts`, this interface provides four operations:
-
-| Method | Signature | Used By |
-|--------|-----------|---------|
-| `get` | `(key: string) => Promise<string \| null>` | Token retrieval, config read, cache lookup |
-| `put` | `(key: string, value: string, options?: { expirationTtl?: number }) => Promise<void>` | Token storage, config write, cache write |
-| `delete` | `(key: string) => Promise<void>` | Config delete, cache invalidation |
-| `list` | `(options: { prefix: string; cursor?: string }) => Promise<{ keys, list_complete, cursor }>` | Cache clearing (enumerate + bulk delete) |
-
-### AppEnv vs Env
-
-| Type | Purpose | Used By |
-|------|---------|---------|
-| `AppEnv` | Portable: Acumatica config strings + `store: IKeyValueStore` | All tool handlers, `AcumaticaClient`, `config.ts`, `metadata-cache.ts`, `acumatica-oauth.ts` |
-| `Env` | CF-specific: the CF bindings (`TOKEN_STORE`, `OAUTH_KV`, `MCP_OBJECT`, `TOKEN_MANAGER`, `INDEX_STORE`, `OAUTH_PROVIDER`, R2) plus the Acumatica connection strings from `wrangler.jsonc` | `index.ts`, `acumatica-auth-handler.ts`, `admin-handler.ts` |
-
-`Env` does **not** extend `AppEnv`. In `AcumaticaMcpServer.init()` the entry point constructs a fresh `AppEnv` object from the CF bindings (see the Cloudflare Adapter below) and passes *that* to tool handlers — it never hot-patches a `store` onto `this.env`, because the CF runtime may share that env reference across requests in the same isolate.
-
-### Cloudflare Adapter
-
-`CloudflareKVStore` (`src/platform/cloudflare-kv-store.ts`) wraps a `KVNamespace` binding as an `IKeyValueStore`. It is a thin passthrough -- every method maps 1:1 to the KV API. It is wired into the fresh `AppEnv` built in `AcumaticaMcpServer.init()` (alongside the `DOTokenProvider` and, when the index bucket is bound, `CloudflareR2BlobStore`):
-
-```typescript
-this.appEnv = {
-  ACUMATICA_URL: this.env.ACUMATICA_URL,
-  // ...other config strings...
-  store: new CloudflareKVStore(this.env.TOKEN_STORE),
-  tokenProvider: new DOTokenProvider(this.env.TOKEN_MANAGER),
-  indexStore: this.env.INDEX_STORE ? new CloudflareR2BlobStore(this.env.INDEX_STORE) : undefined,
-};
-```
-
-### Self-Hosting
-
-For self-hosted deployments, implement `IKeyValueStore` with Redis, SQLite, or an in-memory store, construct an `AppEnv` from environment variables, and wire up `@modelcontextprotocol/sdk` directly. See [Self-Hosting Guide](self-hosting-guide.md) for details.
+Tool handlers and `src/lib/` receive an `AppEnv`: the Acumatica settings plus `IKeyValueStore`, `IBlobStore` and `ITokenProvider`. They never see the database, files or OAuth provider directly. The login flow and admin console receive `Env`, which also has the token manager, audit log and OAuth provider. Both are assembled in `src/app.ts`.
 
 ---
 
@@ -620,24 +520,10 @@ Write operations require careful validation, conflict handling, and business rul
 2. Building trust with Acumatica admins who may be cautious about AI access
 3. Understanding usage patterns before adding write capabilities
 
-### Why Durable Objects?
+### Why one process and SQLite?
 
-The honest answer: **remote MCP is a stateful, session-scoped protocol, and a Durable Object is Cloudflare's only stateful, consistently-addressable compute primitive — so the `agents` SDK's `McpAgent` *is* a Durable Object.** Putting the MCP server in a DO is not an à-la-carte choice; it's how `McpAgent.serve("/mcp")` is built (which is also why the binding must be named `MCP_OBJECT`). The reason the SDK is built that way:
-
-1. **The transport is stateful.** An MCP connection over streamable-http/SSE is a *session*: an `initialize` handshake, then a long-lived SSE stream plus follow-up POSTs that must be correlated to that same stream. Plain Workers are stateless and ephemeral — consecutive requests can land on different, short-lived isolates. A DO has a **stable address** (its ID), so every message in one logical session reaches the same instance.
-2. **There's live per-session state to hold.** `init()` registers all 49 tools once, and the instance carries the authenticated user (`this.props.acumaticaUsername`), the `McpServer` object, and the log buffer — none of which you'd want to rebuild per request.
-3. **It needs durable storage + scheduling.** The audit-log buffer is persisted to `ctx.storage` and flushed by a scheduled callback armed through the Agent `schedule()` API (which owns the DO's alarm slot) — a mechanism only Durable Objects provide.
-
-The per-session isolation, cached tool registry, and consistent routing are welcome consequences, not the primary reason. Note the contrast with the **`TokenManager`** DO, which uses the *same* primitive for a different property: it is keyed per-**user** (`idFromName(username)`), not per-session, specifically to serialize refresh-token rotation across a user's concurrent sessions.
+Refreshing an Acumatica token must happen once at a time per user. With one process, an in-memory lock is enough, and SQLite on local disk is consistent and simple to back up. The cost is a few seconds of downtime on each update, and no horizontal scaling. More than one process would need a shared lock and database.
 
 ### Why unwrapFields()?
 
 Acumatica's contract-based REST API wraps every field value as `{value: X}`. This is verbose and confusing for AI assistants. The `unwrapFields()` utility recursively strips these wrappers, turning `{CustomerName: {value: "Acme Corp"}}` into `{CustomerName: "Acme Corp"}`.
-
-### Why AppEnv instead of full Env abstraction?
-
-Rather than abstracting the entire Worker infrastructure (OAuth provider, Durable Objects, auth flow), only the storage layer is abstracted via `IKeyValueStore` + `AppEnv`. This is because:
-
-1. **Tools are the reusable part.** All 49 tools and the Acumatica client only need config strings and a key-value store. They never touch OAuth, DOs, or R2.
-2. **Auth varies fundamentally by platform.** A Node.js self-host would use Express + Passport or skip auth entirely. Abstracting the auth handler would create an interface that no two implementations share.
-3. **Minimal disruption.** Tool handler changes were limited to import swaps (`Env` -> `AppEnv`). No function bodies changed.

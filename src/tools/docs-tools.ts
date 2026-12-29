@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import type { AppEnv } from "../types/acumatica";
@@ -16,18 +17,18 @@ import {
 /**
  * Documentation-knowledge tools, backed by the docs index built from the
  * official Acumatica Markdown documentation set (scripts/build-docs-index.mjs
- * → INDEX_STORE R2). The catalog (headings + Form IDs) is memoized per
- * isolate via loadIndex(); chunk TEXT lives in bounded docs-chunks/* blobs
+ * → <data>/index). The catalog (headings + Form IDs) is memoized via
+ * loadIndex(); chunk TEXT lives in bounded docs-chunks/* blobs
  * fetched on demand here — deliberately NOT through loadIndex(), whose
- * per-isolate memo never evicts and would accumulate the whole ~40 MB corpus
+ * memo never evicts and would accumulate the whole ~40 MB corpus
  * in memory. A small FIFO cache below keeps the last few parts warm instead.
  */
 
 const BUILD_HINT =
   "Documentation index not available. The operator can build it by downloading " +
   "the official Acumatica Markdown documentation set (documentation portal, " +
-  "login required) and running `npm run build-docs-index -- <folder>` followed " +
-  "by `npm run upload-index` — see /docs/documentation-tools.";
+  "login required) and running `npm run build-docs-index -- <folder>`, then " +
+  "copying .index/ to the server's data/index folder — see /docs/documentation-tools.";
 
 // Max characters of section text returned by one get_doc_section call.
 const TEXT_BUDGET = 24_000;
@@ -123,7 +124,7 @@ async function getSingleChunk(env: AppEnv, catalog: DocsCatalog, chunkId: string
   }
   const { guide, ordinal, meta, part } = resolved;
   const blob = await getPart(env, part.key);
-  if (!blob) return { error: `Could not load the section text blob (${part.key}). The docs index may be partially uploaded — the operator should re-run \`npm run upload-index\`.` };
+  if (!blob) return { error: `Could not load the section text blob (${part.key}). The docs index may be partially uploaded — the operator should copy the whole index folder again and restart the server.` };
 
   const text = blob.texts[ordinal - blob.first] ?? "";
   const neighbor = (o: number) =>

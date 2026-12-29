@@ -11,7 +11,7 @@ round-trip to Acumatica:
 | `acumatica_get_doc_section` | Read a section's text — by search result, or directly by Form ID (e.g. `AP301000`) |
 
 They register only when the documentation index is present in the
-`INDEX_STORE` R2 bucket (same conditional-registration model as the
+server's `data/index/` folder (same conditional-registration model as the
 [schema-knowledge tools](/docs/schema-discovery)). A deployment without the
 index simply doesn't advertise them.
 
@@ -97,32 +97,24 @@ authenticate against your licensed instance.
    from 2026 R2, the GitHub set) becomes one catalog guide per top-level
    folder (`user-guide`, `release-notes`, …). Override with
    `--layout topic|guide`. Use `--out <dir>` to build a release into
-   another folder (for a second worker serving a different instance), and
-   upload it with `node scripts/upload-indexes.mjs --dir <dir> --bucket
-   <bucket>`.
-3. **Upload to R2:**
-
-   ```bash
-   npm run upload-index
-   ```
-
-   Chunk parts upload before the catalog so a live worker never reads a
-   catalog that references parts that haven't landed.
-4. **Reconnect** the MCP server in your client (the tools register at
-   session start when the index exists).
+   another folder (for a second deployment serving a different instance).
+3. **Copy it to the server** and restart the app
+   ([commands](self-hosting-guide)). Copy `docs-chunks/` before the catalog,
+   so the catalog never refers to text that hasn't arrived.
+4. **Reconnect** the MCP server in your client.
 
 ### Storage & memory design
 
-The worker memoizes only the small catalog per isolate; section text is
-fetched from R2 on demand with a small in-memory cache. This is deliberate —
-the corpus is ~40 MB and must never be held in worker memory wholesale. See
+The server keeps only the small catalog in memory; section text is
+read from disk on demand with a small in-memory cache. This is deliberate —
+the corpus is ~40 MB and must never be held in memory wholesale. See
 `src/lib/docs-search.ts` and `src/tools/docs-tools.ts`.
 
 ### On upgrades
 
 The index describes one release's documentation. When your instance moves to
 a new Acumatica release, re-download that release's markdown set, rebuild,
-and re-upload — see [Upgrading Acumatica](/docs/upgrading-acumatica). Known
+and copy it again — see [Upgrading Acumatica](/docs/upgrading-acumatica). Known
 quirk of the 2025 R2 download: the guide title pages read "2025 R1" (the
 release notes are genuinely R2); the ingestion strips title-page headings, so
 this only matters for provenance.

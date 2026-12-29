@@ -1,10 +1,11 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
  * Pure writer-payload validation logic.
  * No imports — kept in a separate module so unit tests can import it without
- * pulling in Cloudflare-specific dependencies.
+ * pulling in the server's dependencies.
  */
 
 export type ValidationOk = { ok: true; data: Record<string, unknown> };

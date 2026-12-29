@@ -67,7 +67,7 @@ jobs:
           # The workflow deliberately never moves a published tag, so a wrong
           # one is expensive to walk back; catching it here costs nothing.
           # CLAUDE.md's release checklist keeps package.json, CLAUDE.md,
-          # src/index.ts, src/docs/docs-handler.ts and docs/tool-reference.md in
+          # src/mcp-server.ts, src/docs/docs-handler.ts and docs/tool-reference.md in
           # sync, and package.json is the machine-readable one.
           PKG_VERSION="$(node -p "require('./package.json').version")"
           if [ "${TAG#*-}" != "$PKG_VERSION" ]; then

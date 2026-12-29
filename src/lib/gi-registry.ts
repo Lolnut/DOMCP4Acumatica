@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -22,7 +23,7 @@
  *
  * This module is a runtime-leaf (type-only imports) so its pure gate + parsing
  * logic stays unit-testable under `node --test`. The impure lazy-build /
- * KV-cache orchestration lives in gi-registry-build.ts.
+ * Cache orchestration lives in gi-registry-build.ts.
  */
 
 import type { GiParamMeta } from "./gi-parameters.ts";

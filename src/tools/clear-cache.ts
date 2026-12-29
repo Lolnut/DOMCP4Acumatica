@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import type { AppEnv } from "../types/acumatica";
@@ -13,9 +14,9 @@ export async function handleClearCache(
 ): Promise<unknown> {
   const kv = env.store;
 
-  // The GI registry is memoized per isolate, and getGiRegistry() short-circuits
-  // on that memo *before* it reads KV. Deleting the KV key alone therefore does
-  // nothing for the life of the isolate: the tool reports "cleared" and keeps
+  // The GI registry is memoized in the process, and getGiRegistry() short-circuits
+  // on that memo *before* it reads the store. Deleting the stored copy alone therefore does
+  // nothing until the memo expires: the tool reports "cleared" and keeps
   // serving the stale registry, which reads as "my Acumatica edit didn't take".
   // Reset the memo whenever this clear could plausibly cover the registry.
   if (!target || target === "gi" || target === "gi_registry") resetGiRegistryMemo();

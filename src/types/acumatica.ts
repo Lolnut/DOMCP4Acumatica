@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /** Acumatica wraps every field value in an object */
@@ -1064,7 +1065,7 @@ export interface TaskRecord extends Entity {
 /**
  * Platform-agnostic environment — everything tools, AcumaticaClient,
  * config, and caching need. Contains only Acumatica connection settings
- * and a storage abstraction. No Cloudflare-specific types.
+ * and a storage abstraction.
  *
  * Self-hosted adapters (Node.js + Redis/SQLite) implement this interface
  * to reuse all tool handlers without modification.
@@ -1087,7 +1088,7 @@ export interface AppEnv {
   // Field redaction — comma-separated field name patterns to skip (whitelist)
   REDACT_SKIP?: string;
   // Write tools — set to "true" to enable mutating tools (off by default).
-  // Runtime-overridable via config:writes_enabled in KV (admin console).
+  // Runtime-overridable via config:writes_enabled (admin console).
   ACUMATICA_WRITES_ENABLED?: string;
   // Per-user rate limits (concurrency / per-minute / queue wait). Raw env
   // fallbacks; the resolved numeric form is `rateLimits` below.
@@ -1108,30 +1109,26 @@ export interface AppEnv {
   ACUMATICA_PRODUCTION_HOST?: string;
   ACUMATICA_SANDBOX_HOSTS?: string;
   ACUMATICA_PRODUCTION_TENANT?: string;
-  // Resolved rate limits (KV override → env var → built-in default), computed
-  // once when the session starts so the hot path needs no extra KV read.
+  // Resolved rate limits (stored setting → env var → built-in default), computed
+  // once per MCP request.
   // Optional: when absent, withRateLimit() falls back to DEFAULT_RATE_LIMITS.
   rateLimits?: import("../lib/rate-limiter").RateLimitConfig;
   // Platform-agnostic key-value store (tokens, config, cache)
   store: import("../lib/kv-store").IKeyValueStore;
-  // Serializes per-user Acumatica token refresh so concurrent sessions can't
-  // race on IdentityServer's rotate-on-use refresh tokens (CF: per-user DO).
+  // Serializes per-user Acumatica token refresh so concurrent requests can't
+  // race on IdentityServer's rotate-on-use refresh tokens.
   tokenProvider: import("../lib/token-provider").ITokenProvider;
-  // Read-only store for the schema-knowledge indexes (CF: R2). Optional — when
-  // absent (no index uploaded / self-host without a blob store), the
-  // schema-knowledge tools degrade to a "build the index" hint. (CF: R2)
+  // Read-only store for the schema and docs indexes. The tools that need an
+  // index are only registered when it exists.
   indexStore?: import("../lib/blob-store").IBlobStore;
 }
 
 /**
- * Cloudflare Worker bindings. Mirrors the Acumatica connection fields from
- * AppEnv (so both types can be fed from wrangler.jsonc `vars` + secrets)
- * but intentionally does NOT extend AppEnv — the CF runtime does not
- * provide a `store`; that's built in the McpAgent DO from `TOKEN_STORE`.
- * The McpAgent constructs an AppEnv from an Env at init time.
+ * What the HTTP handlers (login flow, admin console) receive as `c.env`.
+ * Built once at startup by src/server-config.ts and src/app.ts. Tool handlers
+ * get the narrower AppEnv instead.
  */
 export interface Env {
-  // Acumatica connection (duplicated from AppEnv so CF bindings + secrets populate this directly)
   ACUMATICA_URL: string;
   ACUMATICA_TENANT: string;
   ACUMATICA_ENDPOINT_VERSION: string;
@@ -1148,7 +1145,7 @@ export interface Env {
   REDACT_PATTERNS?: string;
   REDACT_SKIP?: string;
   ACUMATICA_WRITES_ENABLED?: string;
-  // Per-user rate limits — runtime-overridable via config:rate_limit_* in KV
+  // Per-user rate limits — runtime-overridable via config:rate_limit_*
   ACUMATICA_MAX_CONCURRENT?: string;
   ACUMATICA_MAX_PER_MINUTE?: string;
   ACUMATICA_RATE_LIMIT_QUEUE_WAIT_MS?: string;
@@ -1160,22 +1157,16 @@ export interface Env {
   ACUMATICA_PRODUCTION_HOST?: string;
   ACUMATICA_SANDBOX_HOSTS?: string;
   ACUMATICA_PRODUCTION_TENANT?: string;
-  // Raw KV binding (used by auth handler and admin handler which need direct KV access)
-  TOKEN_STORE: KVNamespace;
-  // OAuth provider — OAUTH_KV is required by @cloudflare/workers-oauth-provider internally
-  OAUTH_KV: KVNamespace;
-  OAUTH_PROVIDER: OAuthProviderHelpers;
-  // Durable Object
-  MCP_OBJECT: DurableObjectNamespace;
-  // Per-user token-refresh serializer (see TokenManager DO)
-  TOKEN_MANAGER: DurableObjectNamespace<import("../token-manager").TokenManager>;
-  // Admin interface — secret for admin login (set via wrangler secret put ADMIN_SECRET)
+  /** Password for the admin console. Unset disables the console. */
   ADMIN_SECRET?: string;
-  // R2 bucket for long-term log storage via Logpush
-  mcp4acumatica_logs?: R2Bucket;
-  // R2 bucket holding the schema-knowledge indexes (schema-index.json, etc.).
-  // Optional — the schema-knowledge tools degrade gracefully when unbound or empty.
-  INDEX_STORE?: R2Bucket;
+  TOKEN_STORE: import("../lib/kv-store").IKeyValueStore;
+  TOKEN_MANAGER: import("../lib/token-provider").ITokenManager;
+  AUDIT_LOG: import("../lib/audit-log").IAuditLog;
+  INDEX_STORE: import("../lib/blob-store").IBlobStore;
+  /** Storage for the OAuth provider library, which looks it up by this name. */
+  OAUTH_KV: import("../platform/sqlite-store").OAuthKv;
+  /** Added to each request by the OAuth provider library. */
+  OAUTH_PROVIDER: OAuthProviderHelpers;
 }
 
 /** Helpers injected by @cloudflare/workers-oauth-provider */
@@ -1197,7 +1188,7 @@ export type AuthProps = {
   [key: string]: unknown;
 };
 
-/** Stored token shape in KV */
+/** Stored token shape */
 export interface StoredToken {
   access_token: string;
   refresh_token: string;

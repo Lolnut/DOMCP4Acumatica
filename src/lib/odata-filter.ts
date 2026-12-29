@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -29,7 +30,7 @@
  *
  * Lives in its own dependency-free module so the regression test can import it
  * under Node's TypeScript type-stripping without pulling in the
- * Cloudflare/agents import graph.
+ * server's import graph.
  */
 
 // `[^()]*` for the argument list deliberately refuses nested parentheses. The

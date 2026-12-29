@@ -4,36 +4,37 @@ Remote MCP server connecting Claude to Acumatica ERP 2025 R2 through the contrac
 
 This is a fork of [hallboys/MCP4Acumatica](https://github.com/hallboys/MCP4Acumatica), taken at 0.57.0. Current version: `0.57.0`.
 
-**Direction:** the primary goal of this fork is to run on DigitalOcean infrastructure instead of Cloudflare. The code today still targets Cloudflare Workers only. Don't add new Cloudflare dependencies; put platform-specific code behind the interfaces below. Plan: [docs/digitalocean-port-plan.md](docs/digitalocean-port-plan.md).
+It runs as one Node container on a DigitalOcean Droplet ([docs/self-hosting-guide.md](docs/self-hosting-guide.md)). The Cloudflare Workers version it came from is no longer supported.
 
-For design rationale and platform findings, search [docs/upstream-notes.md](docs/upstream-notes.md) (large: grep it, don't read it whole). It describes the upstream authors' instances and deployments, not ours.
+For design rationale and platform findings, search [docs/upstream-notes.md](docs/upstream-notes.md) (large: grep it, don't read it whole). It describes the upstream authors' instances and their Cloudflare deployment, not ours.
 
 ## Commands
 
 ```bash
 npm ci
-npx tsc --noEmit     # type check
-npm test             # node --test with TS type-stripping
-npx wrangler dev     # local dev (Cloudflare runtime); needs .dev.vars, see .dev.vars.example
+npm run typecheck
+npm test             # unit tests: node --test with TS type-stripping
+npm run test:e2e     # builds dist/ and runs it against a fake Acumatica
+npm run dev          # build and run locally; needs .env, see .env.example
 ```
 
 ## Architecture
 
 Claude → `/authorize` → Acumatica login → `/callback` → canary-GI access check → `/consent` → `/mcp`.
 
-- `src/index.ts`: entry point, OAuth provider wrapper, MCP server and tool registration. Every tool runs through `callTool`.
+- `src/server.ts`: entry point (settings, storage, HTTP, shutdown). `src/app.ts`: request handling, OAuth provider wrapper, `/mcp`. `src/server-config.ts`: environment variables.
+- `src/mcp-server.ts`: tool registration (upstream's `src/index.ts`). A new instance per request. Every tool runs through `callTool`.
 - `src/auth/`: Acumatica OAuth flow and token refresh. Acumatica is the only identity provider.
-- `src/token-manager.ts`: serializes token refresh per user.
 - `src/lib/`: platform-neutral logic (Acumatica client, host guard, redaction, rate limits, GI registry, config).
-- `src/platform/`: Cloudflare implementations of the platform interfaces.
+- `src/platform/`: SQLite, file and in-process implementations of the platform interfaces, plus the OAuth library shims.
 - `src/tools/`: tool definitions and handlers. `src/admin/`, `src/docs/`: admin console and docs site.
-- `scripts/`: offline builders for the schema and docs indexes. `acumatica/`: customization project and GIs to import.
+- `scripts/`: esbuild bundling, database backup, and offline builders for the schema and docs indexes. `acumatica/`: customization project and GIs to import.
 
 ### Platform boundary
 
-Tools and `src/lib/` use `AppEnv` (`src/types/acumatica.ts`), never the Cloudflare `Env`. Interfaces: `IKeyValueStore`, `IBlobStore`, `ITokenProvider`.
+Tools and `src/lib/` use `AppEnv` (`src/types/acumatica.ts`), never `Env`. Interfaces: `IKeyValueStore`, `IBlobStore`, `ITokenProvider`, `IAuditLog`.
 
-Still tied to Cloudflare: `@cloudflare/workers-oauth-provider`, `McpAgent` and its Durable Object (sessions, audit-log buffer), the `TokenManager` Durable Object, KV, R2, and Logpush. See [docs/self-hosting-guide.md](docs/self-hosting-guide.md).
+`@cloudflare/workers-oauth-provider` is written for Workers. `scripts/build.mjs` replaces its runtime import and gives it `guardedFetch`, which refuses private addresses. Never set its `global_fetch_strictly_public` flag without that fetch. The version is pinned; run `npm run test:e2e` before changing it.
 
 ## Adding tools
 
@@ -51,7 +52,7 @@ Still tied to Cloudflare: `@cloudflare/workers-oauth-provider`, `McpAgent` and i
 
 **Auth and Acumatica calls**
 - Every request to Acumatica goes through `acumaticaFetch()` (`src/lib/acumatica-target.ts`), which enforces the host/tenant guard.
-- Acumatica rotates the refresh token on every use. Refreshes must be serialized per user across all processes, or users get logged out.
+- Acumatica rotates the refresh token on every use. Refreshes must be serialized per user, or users get logged out. `LocalTokenManager` does this in memory, so never run two processes on one data folder.
 - Request the `api` scope, not `api:concurrent_access`. `offline_access` is required for refresh tokens.
 - Keep the OAuth `state` cookie check, and keep the state record single-use.
 - Acumatica SaaS returns 401 for any unauthenticated path, so a 401 does not prove a tenant or endpoint exists.
@@ -63,8 +64,10 @@ Still tied to Cloudflare: `@cloudflare/workers-oauth-provider`, `McpAgent` and i
 - An empty 2xx body is an error, not "no rows".
 - Field values arrive as `{value: X}`. Use `unwrapFields()` / `wrapFields()`. `unwrapFields()` drops `custom` fields on purpose.
 
-**Cloudflare runtime (until replaced)**
-- Don't call `setAlarm()` or override `alarm()` in the `McpAgent` class; use `this.schedule()`. The Durable Object binding must be named `MCP_OBJECT`.
+**Long-running process**
+- Module-level state lives until a restart. Give caches an expiry (see `gi-registry-build.ts`).
+- Trust only `CLIENT_IP_HEADER` for the client address; `app.ts` sets it.
+- Audit events go through `src/lib/logger.ts`, which also writes them to disk. Plain `console.log` is not kept.
 
 **Tests**
 - Tests run in strip-only mode: modules under test can't use extensionless runtime imports or constructor parameter properties. Keep tested modules import-free, or import siblings with an explicit `.ts`. `src/lib/rate-limiter.ts` must have no runtime imports.
@@ -75,10 +78,10 @@ A parameterized GI queried without its parameters returns wrong data with no err
 
 ## Configuration
 
-- `wrangler.jsonc` is a template with placeholders. This repo is public: never commit real hosts, tenants, IDs, secrets or tenant data. For local values, use `git update-index --skip-worktree wrangler.jsonc`.
+- Settings and secrets live in `.env` (gitignored); `.env.example` is the template. This repo is public: never commit real hosts, tenants, IDs, secrets or tenant data.
 - Secrets: `ACUMATICA_CLIENT_ID`, `ACUMATICA_CLIENT_SECRET`, `COOKIE_ENCRYPTION_KEY`, `ADMIN_SECRET`.
-- Settings changed in `/docs/admin/settings` are stored under `config:*` and override environment variables.
-- The full variable list is in `docs/upstream-notes.md` → Configuration. The sandbox guard (`ACUMATICA_PRODUCTION_HOST` and related) is explained in `README.md`.
+- Settings changed in `/docs/admin/settings` are stored under `config:*` and override environment variables from the next request.
+- Upstream's variable list is in `docs/upstream-notes.md` → Configuration. The sandbox guard (`ACUMATICA_PRODUCTION_HOST` and related) is explained in `README.md`.
 
 ## Acumatica Version Upgrades
 
@@ -93,11 +96,13 @@ git fetch upstream
 git log --oneline main..upstream/main
 ```
 
+Upstream changes to `src/index.ts` belong in `src/mcp-server.ts`.
+
 Keep Hall Boys copyright headers. When you change an upstream source file, add `// Modified for the DOMCP4Acumatica fork.` under the copyright line. New files get only `// SPDX-License-Identifier: Apache-2.0`.
 
 ## Commit / Push / Tag Checklist
 
-1. Run the type check and tests.
+1. Run the type check, unit tests and end-to-end tests.
 2. Update the affected docs.
-3. For a release, add a `CHANGELOG.md` entry and set the version in `package.json`, `package-lock.json`, `CLAUDE.md`, `src/index.ts`, `src/docs/docs-handler.ts` and `docs/tool-reference.md`.
+3. For a release, add a `CHANGELOG.md` entry and set the version in `package.json`, `package-lock.json`, `CLAUDE.md`, `src/mcp-server.ts`, `src/docs/docs-handler.ts` and `docs/tool-reference.md`.
 4. To tag, run the **Release** workflow in GitHub Actions (`25R2-X.Y.Z`). It creates the tag and the GitHub Release. Pushing a tag by hand creates no Release.

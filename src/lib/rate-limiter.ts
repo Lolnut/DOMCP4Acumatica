@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 // NOTE: keep this module free of *runtime* imports (type-only is fine). It is
@@ -9,14 +10,14 @@ import type { IKeyValueStore } from "./kv-store";
 
 /**
  * Resolved per-user rate-limit settings. Runtime-configurable from the admin
- * console (`config:rate_limit_*` in KV) — see CONFIG_KEYS in config.ts. The
- * DO resolves these once in `init()` and hands them to AcumaticaClient via
- * `AppEnv.rateLimits`, so there's no extra KV read on the hot path.
+ * console (stored as `config:rate_limit_*`) — see CONFIG_KEYS in config.ts. The
+ * MCP server resolves these once per request and hands them to AcumaticaClient
+ * via `AppEnv.rateLimits`.
  */
 export interface RateLimitConfig {
-  /** Max simultaneous in-flight Acumatica calls per user (per isolate). */
+  /** Max simultaneous in-flight Acumatica calls per user (per server process). */
   maxConcurrent: number;
-  /** Max Acumatica calls per user per calendar minute (KV-backed). */
+  /** Max Acumatica calls per user per calendar minute (stored). */
   maxPerMinute: number;
   /**
    * How long to wait for a busy concurrency slot to free up before rejecting.
@@ -54,13 +55,13 @@ const STALE_SLOT_MS = 60_000;
 // How often a queued caller re-checks for a free concurrency slot.
 const SLOT_POLL_MS = 50;
 
-// Per-username in-isolate concurrency tracking. We store each active call
+// Per-username concurrency tracking. We store each active call
 // as `{id -> startedAt}` rather than a bare counter so any slot that
-// escapes the try/finally (a bug, an uncaught rejection, an isolate that
+// escapes the try/finally (a bug, an uncaught rejection, a request that
 // freezes mid-call) self-heals once the entry ages past STALE_SLOT_MS —
 // previously a leak would permanently eat one of the user's three slots.
 // Scoping by username (rather than process-global) also prevents users
-// on the same isolate from contaminating each other's limits.
+// on the same server from contaminating each other's limits.
 const activeSlots = new Map<string, Map<string, number>>();
 
 function pruneStale(slots: Map<string, number>): void {
@@ -181,14 +182,13 @@ async function acquireSlot(
 /**
  * Enforce concurrency + per-minute rate limits scoped to a user key.
  *
- * - Concurrency: in-isolate per-user slot map with self-healing stale-slot
+ * - Concurrency: per-user slot map with self-healing stale-slot
  *   pruning and a bounded wait for a free slot. Bounded per user, not
  *   per-process.
- * - Per-minute: KV-backed sliding bucket keyed by `ratelimit:{userKey}:{minute}`
- *   with a short TTL. Approximate (KV is eventually consistent and the
- *   get/put isn't atomic) but that's fine for rate limiting — it catches
- *   runaway clients without needing strong consistency, and crucially it
- *   survives DO/isolate recycling so clients can't bypass by reconnecting.
+ * - Per-minute: stored bucket keyed by `ratelimit:{userKey}:{minute}`
+ *   with a short TTL. Approximate (the get and put
+ *   aren't atomic), which is fine for catching runaway clients. It is stored,
+ *   so reconnecting or a server restart doesn't reset it.
  *
  * Ordering is slot-first, then the minute bucket: a request rejected on
  * concurrency never consumes a per-minute token, so a burst that gets turned
@@ -232,8 +232,7 @@ export async function withRateLimit<T>(
         secondsUntilNextMinute()
       );
     }
-    // TTL of 120s lets the bucket cover the full minute plus spillover; KV
-    // TTL minimum is 60s on Cloudflare.
+    // TTL of 120s lets the bucket cover the full minute plus spillover.
     await store
       .put(counterKey, String(current + 1), { expirationTtl: 120 })
       .catch(() => {});

@@ -1,11 +1,10 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
-import { OAuthProvider, getOAuthApi } from "@cloudflare/workers-oauth-provider";
-import { McpAgent } from "agents/mcp";
 import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { Env, AppEnv, AuthProps } from "./types/acumatica";
+import type { AppEnv, AuthProps } from "./types/acumatica";
 import { GETTER_TOOLS, paramsShape, runGetter } from "./tools/getter-registry";
 import { WRITER_TOOLS, writerParamsShape, runWriter } from "./tools/writer-registry";
 import { handleRunInquiry } from "./tools/generic-inquiries";
@@ -25,52 +24,42 @@ import { indexExists, INDEX_KEYS } from "./lib/index-store";
 import { AcumaticaApiError } from "./lib/acumatica-client";
 import { RateLimitError, rateLimitEnvelope } from "./lib/rate-limiter";
 import { redactFields, redactParamsForLog } from "./lib/redact";
-import { logRedaction, logError, logRateLimit, writeLogsToR2 } from "./lib/logger";
+import { logRedaction, logError, logRateLimit, logRecord } from "./lib/logger";
 import { getConfig, resolveRateLimits } from "./lib/config";
-import { CloudflareKVStore } from "./platform/cloudflare-kv-store";
-import { CloudflareR2BlobStore } from "./platform/cloudflare-r2-blob-store";
-import { DOTokenProvider } from "./platform/do-token-provider";
-import { AcumaticaAuthHandler } from "./auth/acumatica-auth-handler";
 import { ReauthRequiredError } from "./auth/acumatica-oauth";
-import { pickAcumaticaTargetEnv } from "./lib/acumatica-target";
 
-// Re-exported so the Cloudflare runtime can find the DO class named in
-// wrangler.jsonc's durable_objects bindings / migrations.
-export { TokenManager } from "./token-manager";
-
-export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, AuthProps> {
-  server = new McpServer({
+/**
+ * The MCP server for one request.
+ *
+ * The HTTP transport is stateless, so app.ts builds one of these per request,
+ * for the user the bearer token belongs to. Nothing here may outlive the
+ * request; anything shared (tokens, rate limits, caches) lives in `appEnv` or
+ * in module-level state.
+ */
+export class AcumaticaMcpServer {
+  readonly server = new McpServer({
     name: "mcp4acumatica",
     version: "0.57.0",
   });
 
-  // agents 0.21.0 types `props` as optional (`props?: Props`), but on this
-  // server every /mcp request passes OAuthProvider bearer validation first,
-  // which injects the auth props before the DO ever runs a tool. Re-narrow
-  // to the 0.0.98-era non-optional type; `declare` emits no field, so the
-  // base class keeps ownership of the actual value.
-  declare props: AuthProps;
-
+  private readonly appEnv: AppEnv;
+  private readonly props: AuthProps;
+  /** Signs the user out of every MCP client. See callTool. */
+  private readonly revokeUserGrants: (username: string) => Promise<void>;
   private redactPatterns?: string;
   private redactSkip?: string;
-  // Constructed in init(); never mutate `this.env` (which the CF runtime
-  // hands us) because that object is shared across the isolate.
-  private appEnv!: AppEnv;
 
-  // ── Log buffering ──────────────────────────────────────────────
-  // Buffer entries and flush to R2 when the buffer hits a size
-  // threshold OR a scheduled flush fires. The buffer is persisted to
-  // `ctx.storage` on every append, so eviction between the tool call
-  // and the scheduled flush can't drop the batch — the schedule runs
-  // on a fresh DO instance with empty memory and hydrates the buffer
-  // from storage before flushing.
-  //
-  // Scheduling goes through the Agent `schedule()` API, NOT a raw
-  // `ctx.storage.setAlarm()` + `alarm()` override: since agents 0.21.0
-  // the base Agent owns the DO's single alarm slot (its scheduler
-  // re-arms and even deletes the alarm as it sees fit), so a raw
-  // setAlarm would be silently cancelled and an alarm() override would
-  // shadow the base dispatcher.
+  constructor(
+    appEnv: AppEnv,
+    props: AuthProps,
+    revokeUserGrants: (username: string) => Promise<void>
+  ) {
+    // Copied because init() sets rateLimits on it.
+    this.appEnv = { ...appEnv };
+    this.props = props;
+    this.revokeUserGrants = revokeUserGrants;
+  }
+
   /**
    * Every tool registered in init(), by name, so annotations and the
    * writes-disabled visibility rule can be applied in one place
@@ -85,54 +74,13 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
     return registered;
   }) as McpServer["tool"];
 
-  private logBuffer: Record<string, unknown>[] = [];
-  private bufferHydrated = false;
-  private flushScheduled = false;
-  private flushing = false;
-  private static readonly LOG_FLUSH_THRESHOLD = 25;  // entries
-  private static readonly LOG_FLUSH_DELAY_MS = 15_000;
-  private static readonly LOG_RETRY_DELAY_MS = 30_000;
-  private static readonly LOG_BUFFER_KEY = "log_buffer";
-
   async init() {
-    // Build the platform-agnostic AppEnv from the Cloudflare bindings.
-    // We construct a fresh object rather than mutating `this.env`; the CF
-    // runtime may share that env reference across requests in the same
-    // isolate, so hot-patching a `store` field onto it would be a
-    // cross-request side effect masquerading as instance state.
-    this.appEnv = {
-      // The host/tenant guard's variables, copied as a set so none can be
-      // dropped here (a missing ACUMATICA_PRODUCTION_HOST would turn the
-      // guard off for every tool call). The explicit fields below win.
-      ...pickAcumaticaTargetEnv(this.env),
-      ACUMATICA_URL: this.env.ACUMATICA_URL,
-      ACUMATICA_TENANT: this.env.ACUMATICA_TENANT,
-      ACUMATICA_ENDPOINT_VERSION: this.env.ACUMATICA_ENDPOINT_VERSION,
-      ACUMATICA_ENDPOINT_NAME: this.env.ACUMATICA_ENDPOINT_NAME,
-      ACUMATICA_MAX_RECORDS: this.env.ACUMATICA_MAX_RECORDS,
-      ACUMATICA_CLIENT_ID: this.env.ACUMATICA_CLIENT_ID,
-      ACUMATICA_CLIENT_SECRET: this.env.ACUMATICA_CLIENT_SECRET,
-      COOKIE_ENCRYPTION_KEY: this.env.COOKIE_ENCRYPTION_KEY,
-      ACUMATICA_WRITES_ENABLED: this.env.ACUMATICA_WRITES_ENABLED,
-      REDACT_PATTERNS: this.env.REDACT_PATTERNS,
-      REDACT_SKIP: this.env.REDACT_SKIP,
-      ACUMATICA_MAX_CONCURRENT: this.env.ACUMATICA_MAX_CONCURRENT,
-      ACUMATICA_MAX_PER_MINUTE: this.env.ACUMATICA_MAX_PER_MINUTE,
-      ACUMATICA_RATE_LIMIT_QUEUE_WAIT_MS: this.env.ACUMATICA_RATE_LIMIT_QUEUE_WAIT_MS,
-      ACUMATICA_GI_COUNT: this.env.ACUMATICA_GI_COUNT,
-      ACUMATICA_GI_PARAMETERS: this.env.ACUMATICA_GI_PARAMETERS,
-      store: new CloudflareKVStore(this.env.TOKEN_STORE),
-      tokenProvider: new DOTokenProvider(this.env.TOKEN_MANAGER),
-      indexStore: this.env.INDEX_STORE ? new CloudflareR2BlobStore(this.env.INDEX_STORE) : undefined,
-    };
-
-    // Read runtime config from KV with env var fallback
+    // Stored settings win over environment variables. Read on every request, so
+    // a change in the admin console applies to the next tool call.
     this.redactPatterns = await getConfig(this.appEnv.store, "redact_patterns", this.appEnv.REDACT_PATTERNS);
     this.redactSkip = await getConfig(this.appEnv.store, "redact_skip", this.appEnv.REDACT_SKIP);
 
-    // Resolve rate limits once here rather than per Acumatica call — the
-    // alternative is three KV reads on every outbound request. Same
-    // "applies on the next DO instance" semantics as the other settings.
+    // Resolved once per request rather than once per Acumatica call.
     this.appEnv.rateLimits = await resolveRateLimits(this.appEnv.store, this.appEnv);
 
     // Register the 38 per-entity getter tools from the registry.
@@ -167,21 +115,15 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
         spec.description,
         writerParamsShape(spec),
         async (args: Record<string, string | undefined>) => {
-          // Collect the write_mutation audit entry so callTool persists it to
-          // R2 alongside tool_invocation — logMutation()'s console.log alone
-          // only reaches `wrangler tail`, not the durable trail / admin console.
-          const mutationEntries: Record<string, unknown>[] = [];
           return this.callTool(
             () => runWriter(
               spec,
               this.appEnv,
               this.props.acumaticaUsername,
               { payload: args.payload ?? "", confirm: args.confirm },
-              (entry) => mutationEntries.push(entry),
             ),
             spec.name,
             args,
-            mutationEntries,
           );
         }
       );
@@ -355,7 +297,7 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
 
     // ── Schema-knowledge tools ────────────────────────────────
     // Offline catalog/search over the schema index built from swagger.json
-    // (scripts/build-schema-index.mjs → INDEX_STORE R2). No tenant round-trip.
+    // (scripts/build-schema-index.mjs → <data>/index). No tenant round-trip.
     // Registered only when the schema index is present, so a deploy without a
     // built index simply doesn't advertise tools that would error.
     if (await indexExists(this.appEnv, INDEX_KEYS.schema)) {
@@ -433,7 +375,7 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
 
     // ── Documentation-knowledge tools ─────────────────────────
     // Offline search + retrieval over the official Acumatica documentation
-    // set (scripts/build-docs-index.mjs → INDEX_STORE R2). The content is
+    // set (scripts/build-docs-index.mjs → <data>/index). The content is
     // licensed material the operator downloads with their own portal login;
     // it is served only to this server's authenticated users. Registered
     // only when the docs index is present. Both tools skip field redaction
@@ -468,7 +410,6 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
             () => handleSearchDocs(this.appEnv, { query, formId, guide, topN }),
             "acumatica_search_docs",
             { query, formId, guide, topN },
-            undefined,
             true
           );
         }
@@ -487,7 +428,6 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
             () => handleGetDocSection(this.appEnv, { ref }),
             "acumatica_get_doc_section",
             { ref },
-            undefined,
             true
           );
         }
@@ -521,10 +461,8 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
    *
    * - readOnlyHint is what Microsoft 365 Copilot federated connectors require
    *   before they will enable a tool; Claude treats it as a hint only.
-   * - Hiding (disable) rather than removing keeps the writer tools registered,
-   *   so a future per-user write gate can re-enable them per session. runWriter
-   *   still enforces the kill switch on every call regardless.
-   * - Same "applies on the next DO instance" semantics as the other settings.
+   * - Writer tools are hidden (disabled) while writes are off. runWriter still
+   *   enforces the kill switch on every call regardless.
    */
   private async applyToolPolicy(): Promise<void> {
     const writerNames = new Set(WRITER_TOOLS.map((s) => s.name));
@@ -541,136 +479,6 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
   }
 
   /**
-   * Hydrate the in-memory buffer from persistent storage. Runs once per
-   * DO instance lifetime. This is the piece that lets the scheduled
-   * flush survive DO eviction: when the runtime spins up a fresh
-   * instance to run the schedule callback, `this.logBuffer` starts
-   * empty, and without hydration the flush would be a no-op.
-   */
-  private async hydrateBuffer(): Promise<void> {
-    if (this.bufferHydrated) return;
-    const persisted = await this.ctx.storage.get<Record<string, unknown>[]>(
-      AcumaticaMcpServer.LOG_BUFFER_KEY
-    );
-    if (persisted && persisted.length > 0) {
-      // Persisted entries are older than anything already pushed in this
-      // instance — keep them first so R2 files stay chronologically ordered.
-      this.logBuffer = [...persisted, ...this.logBuffer];
-    }
-    this.bufferHydrated = true;
-  }
-
-  /** Mirror the in-memory buffer to DO storage (or clear it when empty). */
-  private async persistBuffer(): Promise<void> {
-    if (this.logBuffer.length === 0) {
-      await this.ctx.storage.delete(AcumaticaMcpServer.LOG_BUFFER_KEY);
-    } else {
-      await this.ctx.storage.put(AcumaticaMcpServer.LOG_BUFFER_KEY, this.logBuffer);
-    }
-  }
-
-  /**
-   * Flush buffered log entries to R2. Serialized via `flushing` so the
-   * threshold path and scheduled path can't race. On R2 failure the
-   * snapshot is re-enqueued at the head of the buffer and a retry
-   * flush is scheduled — previously this silently dropped the batch.
-   */
-  private async flushLogs(): Promise<void> {
-    if (this.flushing) return;
-    this.flushing = true;
-    try {
-      await this.hydrateBuffer();
-      if (this.logBuffer.length === 0) return;
-      const entries = this.logBuffer.slice();
-      this.logBuffer = [];
-      await this.persistBuffer();
-      const ok = await writeLogsToR2(this.env.mcp4acumatica_logs, entries);
-      if (!ok) {
-        // Re-enqueue at the head so ordering is preserved, and schedule
-        // a retry flush. Any entries buffered during the await go after.
-        this.logBuffer = [...entries, ...this.logBuffer];
-        await this.persistBuffer();
-        await this.scheduleFlush(AcumaticaMcpServer.LOG_RETRY_DELAY_MS);
-      }
-    } finally {
-      this.flushing = false;
-    }
-  }
-
-  /**
-   * Add log entries to the buffer. Flush immediately if the size
-   * threshold is reached; otherwise ensure a flush is scheduled so an
-   * idle buffer still lands in R2. The buffer is mirrored to DO
-   * storage so eviction before the schedule fires can't drop it.
-   */
-  private async bufferLogs(entries: Record<string, unknown>[]): Promise<void> {
-    await this.hydrateBuffer();
-    this.logBuffer.push(...entries);
-    await this.persistBuffer();
-    if (this.logBuffer.length >= AcumaticaMcpServer.LOG_FLUSH_THRESHOLD && !this.flushing) {
-      await this.flushLogs();
-      return;
-    }
-    await this.scheduleFlush(AcumaticaMcpServer.LOG_FLUSH_DELAY_MS);
-  }
-
-  /**
-   * Arm a one-shot scheduled flush via the Agent scheduler. The
-   * in-memory dedup flag resets on eviction while the schedule row
-   * persists; a duplicate row is harmless (flushLogs is mutex'd and
-   * no-ops on an empty buffer), so per-instance dedup is enough.
-   */
-  private async scheduleFlush(delayMs: number): Promise<void> {
-    if (this.flushScheduled) return;
-    this.flushScheduled = true;
-    await this.schedule(Math.ceil(delayMs / 1000), "flushLogsScheduled");
-  }
-
-  /**
-   * Scheduled-flush callback — fires after LOG_FLUSH_DELAY_MS of idle
-   * to drain the buffer. May run on a fresh DO instance after
-   * eviction, so `flushLogs()` hydrates from storage before flushing
-   * to R2. Public because the Agent scheduler dispatches to it by
-   * method name.
-   */
-  async flushLogsScheduled(): Promise<void> {
-    this.flushScheduled = false;
-    await this.flushLogs();
-  }
-
-  /**
-   * Revoke this user's MCP grant(s) so the next `/mcp` request fails bearer
-   * validation (401 + WWW-Authenticate) and the client silently re-runs OAuth.
-   * Called when the downstream Acumatica authorization is permanently dead.
-   *
-   * The grant's `userId` is the Acumatica username (see completeAuthorization
-   * in the auth handler), so we can find this user's grants without threading a
-   * grant ID through props. All of the user's grants share the one per-user
-   * Acumatica token — if it's dead it's dead for every client, so revoking all
-   * of them is correct; each re-auths independently on its next call.
-   *
-   * `env.OAUTH_PROVIDER` is injected only on the Worker request path, not on the
-   * DO's env, so we reconstruct the helpers from the shared provider options.
-   */
-  private async revokeUserGrantsForReauth(): Promise<void> {
-    const username = this.props.acumaticaUsername;
-    if (!username) return;
-    try {
-      const api = getOAuthApi(oauthProviderOptions, this.env);
-      let cursor: string | undefined;
-      do {
-        const page = await api.listUserGrants(username, cursor ? { cursor } : undefined);
-        await Promise.allSettled(page.items.map((g) => api.revokeGrant(g.id, username)));
-        cursor = page.cursor;
-      } while (cursor);
-    } catch (err) {
-      // Revocation is best-effort — if it fails the user falls back to the
-      // existing "please reconnect" behavior rather than silent re-auth.
-      console.error("Failed to revoke MCP grant for re-auth:", err instanceof Error ? err.message : err);
-    }
-  }
-
-  /**
    * Wraps a tool handler, catching known errors and returning
    * MCP-formatted text content.
    */
@@ -678,7 +486,6 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
     fn: () => Promise<unknown>,
     toolName?: string,
     params?: Record<string, unknown>,
-    extraR2Entries?: Record<string, unknown>[],
     // The docs tools set this: their payload is vendor documentation, not
     // business data, and the payroll/1099/AP guides legitimately discuss
     // fields NAMED "SSN" etc. — pattern redaction would mangle the prose.
@@ -686,7 +493,6 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
     skipRedaction = false
   ): Promise<{ content: Array<{ type: "text"; text: string }> }> {
     const start = Date.now();
-    const r2Entries: Record<string, unknown>[] = [];
     // Scrub any SSN/card-shaped needles the model passed inside filter
     // expressions or other string params. These go into the long-term
     // audit log; the name-based redactor doesn't help here because the
@@ -696,7 +502,7 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
     try {
       const result = await fn();
 
-      // Apply sensitive field redaction (uses KV config with env var fallback)
+      // Apply sensitive field redaction (stored setting, else environment variable)
       const { data, redactedFields: redacted } = skipRedaction
         ? { data: result, redactedFields: [] as string[] }
         : redactFields(result, this.redactPatterns, this.redactSkip);
@@ -707,15 +513,6 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
           this.props.acumaticaUsername,
           redacted
         );
-        r2Entries.push({
-          level: "info",
-          type: "field_redaction",
-          timestamp: new Date().toISOString(),
-          tool: toolName || "unknown",
-          acumaticaUsername: this.props.acumaticaUsername,
-          redactedFields: redacted,
-          redactedCount: redacted.length,
-        });
       }
 
       // Log successful tool invocation. Per-HTTP-call logs are emitted
@@ -732,15 +529,7 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
         status: "success",
         durationMs,
       };
-      console.log(JSON.stringify(invocationEntry));
-      r2Entries.push(invocationEntry);
-
-      // Include any handler-supplied entries (e.g. write_mutation from runWriter)
-      // so they land in the durable R2 trail, not just `wrangler tail`.
-      if (extraR2Entries?.length) r2Entries.push(...extraR2Entries);
-
-      // Buffer log entries (flushed to R2 on threshold or delayed alarm)
-      await this.bufferLogs(r2Entries);
+      logRecord(invocationEntry);
 
       const content: Array<{ type: "text"; text: string }> = [
         { type: "text" as const, text: JSON.stringify(data, null, 2) },
@@ -778,39 +567,35 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
         error: message,
       };
       logError(toolName || "unknown", error);
-      r2Entries.push(errorEntry);
+      logRecord(errorEntry);
 
       // Rate-limit rejections get their own durable entry so the admin console
       // can answer "are the limits too tight?" — without this they're
       // indistinguishable from Acumatica failures in the tool_error stream,
       // and there'd be no data to tune the (now configurable) caps against.
       if (error instanceof RateLimitError) {
-        r2Entries.push(
-          logRateLimit({
-            timestamp: new Date().toISOString(),
-            tool: toolName || "unknown",
-            acumaticaUsername: this.props.acumaticaUsername,
-            limit: error.limit,
-            limitValue: error.limitValue,
-            retryAfterSeconds: error.retryAfterSeconds,
-            waitedMs: error.waitedMs,
-          })
-        );
+        logRateLimit({
+          timestamp: new Date().toISOString(),
+          tool: toolName || "unknown",
+          acumaticaUsername: this.props.acumaticaUsername,
+          limit: error.limit,
+          limitValue: error.limitValue,
+          retryAfterSeconds: error.retryAfterSeconds,
+          waitedMs: error.waitedMs,
+        });
       }
-
-      // A dry-run mutation entry may already have been collected before a later
-      // failure — persist it too so the attempt is in the durable trail.
-      if (extraR2Entries?.length) r2Entries.push(...extraR2Entries);
-
-      // Buffer log entries (flushed to R2 on threshold or delayed alarm)
-      await this.bufferLogs(r2Entries);
 
       // Hard auth failure: revoke the MCP grant so the next request 401s and
       // the client re-runs OAuth automatically instead of the user manually
       // disconnecting/reconnecting. This turn still returns the error text;
       // Claude typically retries, at which point the re-auth kicks in.
       if (error instanceof ReauthRequiredError) {
-        await this.revokeUserGrantsForReauth();
+        try {
+          await this.revokeUserGrants(this.props.acumaticaUsername);
+        } catch (err) {
+          // Best effort: without it the user reconnects by hand.
+          console.error("Failed to revoke MCP grant for re-auth:", err instanceof Error ? err.message : err);
+        }
       }
 
       // A rate-limit rejection is a server-side guardrail, not a failed query.
@@ -832,30 +617,3 @@ export class AcumaticaMcpServer extends McpAgent<Env, Record<string, unknown>, A
     }
   }
 }
-
-// The OAuthProvider wraps the entire worker.
-// - apiRoute requests (/mcp, /sse) require a valid bearer token
-// - All other requests are passed to the AcumaticaAuthHandler (login flow, health, etc.)
-//
-// The cast on `apiHandler` is narrow on purpose: `McpAgent.serve(path)`
-// returns `{ fetch<E>(...) }` with a generic method, while OAuthProvider
-// expects `ExportedHandler<Env>`. The shapes match but TS can't unify the
-// generic, so we cast to the interface OAuthProvider wants. Replacing the
-// previous `as any` keeps the rest of the type-check honest.
-type ExportedHandlerWithFetch<E> = ExportedHandler<E> & Required<Pick<ExportedHandler<E>, "fetch">>;
-const mcpApiHandler = AcumaticaMcpServer.serve("/mcp") as unknown as ExportedHandlerWithFetch<Env>;
-
-// Shared between the live provider and the DO's grant-revocation path
-// (getOAuthApi reconstructs the helpers from these same options).
-export const oauthProviderOptions = {
-  apiRoute: ["/mcp", "/sse"],
-  apiHandler: mcpApiHandler,
-  defaultHandler: AcumaticaAuthHandler,
-  authorizeEndpoint: "/authorize",
-  tokenEndpoint: "/token",
-  clientRegistrationEndpoint: "/register",
-  clientIdMetadataDocumentEnabled: true,
-  scopesSupported: ["api"],
-};
-
-export default new OAuthProvider(oauthProviderOptions);

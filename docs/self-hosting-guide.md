@@ -1,517 +1,144 @@
-# MCP4Acumatica -- Self-Hosting Guide
+# MCP4Acumatica -- Deployment Guide
 
-How to run the MCP4Acumatica server outside Cloudflare Workers -- on Node.js, Docker, or any platform that supports TypeScript/JavaScript.
+How to run the server on a DigitalOcean Droplet (or any Linux machine with Docker).
 
-## Overview
-
-The default deployment uses Cloudflare Workers, Durable Objects, and KV. However, the tool handlers and core libraries are designed to be **platform-agnostic**. Two abstractions make this possible:
-
-| Abstraction | File | Purpose |
-|-------------|------|---------|
-| `IKeyValueStore` | `src/lib/kv-store.ts` | Platform-agnostic key-value storage interface |
-| `AppEnv` | `src/types/acumatica.ts` | Portable environment type (Acumatica config + store) |
-
-All 44 tool handlers, the `AcumaticaClient`, config system, metadata cache, and token management use `AppEnv` -- they never import Cloudflare-specific types.
-
----
-
-## What's Portable vs. What's Not
-
-### Portable (reuse as-is)
-
-These files use `AppEnv` and `IKeyValueStore` -- no Cloudflare dependencies:
-
-| File(s) | Purpose |
-|---------|---------|
-| `src/tools/*.ts` (36 files) | All 44 tool handlers |
-| `src/lib/acumatica-client.ts` | HTTP client for Acumatica REST API |
-| `src/auth/acumatica-oauth.ts` | Per-user token storage and refresh |
-| `src/lib/config.ts` | Runtime config with env var fallback |
-| `src/lib/metadata-cache.ts` | Schema and GI metadata caching |
-| `src/lib/rate-limiter.ts` | Per-user rate limiting (concurrency slots in memory, per-minute bucket in `IKeyValueStore`) |
-| `src/lib/redact.ts` | Sensitive field redaction |
-| `src/lib/logger.ts` | Structured JSON audit logging |
-| `src/lib/kv-store.ts` | `IKeyValueStore` interface |
-| `src/types/acumatica.ts` | `AppEnv` type + all entity types |
-
-### Cloudflare-Specific (must be replaced)
-
-| File | Purpose | Self-Host Replacement |
-|------|---------|----------------------|
-| `src/index.ts` | McpAgent DO, OAuthProvider wrapper, tool registration | New entry point using `@modelcontextprotocol/sdk` Server |
-| `src/platform/cloudflare-kv-store.ts` | Wraps KVNamespace as IKeyValueStore | Your own IKeyValueStore implementation |
-| `src/auth/acumatica-auth-handler.ts` | Acumatica OAuth flow (Hono + CF helpers) | Your own auth flow (or skip for single-tenant) |
-| `src/admin/admin-handler.ts` | Admin console web UI | Optional -- can be omitted |
-| `src/docs/docs-handler.ts` | Documentation site | Optional -- can be omitted |
-
----
-
-## Step-by-Step: Node.js Self-Hosted Adapter
-
-### 1. Implement `IKeyValueStore`
-
-Choose a storage backend and implement the interface from `src/lib/kv-store.ts`:
-
-```typescript
-interface IKeyValueStore {
-  get(key: string): Promise<string | null>;
-  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
-  delete(key: string): Promise<void>;
-  list(options: { prefix: string; cursor?: string }): Promise<{
-    keys: Array<{ name: string }>;
-    list_complete: boolean;
-    cursor?: string;
-  }>;
-}
+```
+Claude ──HTTPS──▶ Caddy container (TLS) ──▶ app container ──▶ Acumatica
+                                              │
+                                              └─ ./data: app.db (SQLite), logs/, index/, backups/
 ```
 
-#### Option A: In-Memory (simplest, for development)
+**Run only one app container per data folder.** Token-refresh locks and concurrency limits live in that process's memory. A second copy would use the same one-time refresh tokens and log users out.
 
-```typescript
-import type { IKeyValueStore } from "../lib/kv-store";
+## Before you start
 
-export class InMemoryStore implements IKeyValueStore {
-  private data = new Map<string, { value: string; expiresAt?: number }>();
+- A Droplet with Docker Engine and the Compose plugin. 2 GB of RAM is a reasonable start; building the image needs more memory than running it.
+- A domain name whose DNS record points at the Droplet.
+- The [Acumatica-side configuration](https://github.com/Lolnut/DOMCP4Acumatica#acumatica-side-configuration): a Connected Application with the redirect URI `https://<your domain>/callback`, and the `MCPAccess` inquiry.
+- Network access from the Droplet to Acumatica. If Acumatica restricts IP addresses, allow the Droplet's address.
 
-  async get(key: string): Promise<string | null> {
-    const entry = this.data.get(key);
-    if (!entry) return null;
-    if (entry.expiresAt && Date.now() > entry.expiresAt) {
-      this.data.delete(key);
-      return null;
-    }
-    return entry.value;
-  }
+Allow inbound TCP 80 and 443 and UDP 443 in a DigitalOcean Cloud Firewall, plus SSH from your own addresses only. Use the Cloud Firewall and not only `ufw`: ports published by Docker bypass `ufw` rules.
 
-  async put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void> {
-    this.data.set(key, {
-      value,
-      expiresAt: options?.expirationTtl
-        ? Date.now() + options.expirationTtl * 1000
-        : undefined,
-    });
-  }
+## Install
 
-  async delete(key: string): Promise<void> {
-    this.data.delete(key);
-  }
+```bash
+git clone https://github.com/Lolnut/DOMCP4Acumatica.git
+cd DOMCP4Acumatica
 
-  async list(options: { prefix: string; cursor?: string }): Promise<{
-    keys: Array<{ name: string }>;
-    list_complete: boolean;
-    cursor?: string;
-  }> {
-    const keys = [...this.data.keys()]
-      .filter((k) => k.startsWith(options.prefix))
-      .map((name) => ({ name }));
-    return { keys, list_complete: true };
-  }
-}
+# The app runs as uid 1000 and must own its data folder.
+mkdir -p data/index
+sudo chown -R 1000:1000 data
+sudo chmod 700 data
+
+cp .env.example .env
+chmod 600 .env
 ```
 
-#### Option B: Redis (production)
+Edit `.env`. Generate the two secrets with:
 
-```typescript
-import type { IKeyValueStore } from "../lib/kv-store";
-import Redis from "ioredis";
-
-export class RedisStore implements IKeyValueStore {
-  constructor(private redis: Redis) {}
-
-  async get(key: string): Promise<string | null> {
-    return this.redis.get(key);
-  }
-
-  async put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void> {
-    if (options?.expirationTtl) {
-      await this.redis.set(key, value, "EX", options.expirationTtl);
-    } else {
-      await this.redis.set(key, value);
-    }
-  }
-
-  async delete(key: string): Promise<void> {
-    await this.redis.del(key);
-  }
-
-  async list(options: { prefix: string; cursor?: string }): Promise<{
-    keys: Array<{ name: string }>;
-    list_complete: boolean;
-    cursor?: string;
-  }> {
-    const startCursor = options.cursor || "0";
-    const [nextCursor, results] = await this.redis.scan(
-      parseInt(startCursor),
-      "MATCH", `${options.prefix}*`,
-      "COUNT", 100
-    );
-    return {
-      keys: results.map((name) => ({ name })),
-      list_complete: nextCursor === "0",
-      cursor: nextCursor === "0" ? undefined : nextCursor,
-    };
-  }
-}
+```bash
+openssl rand -hex 32      # COOKIE_ENCRYPTION_KEY
+openssl rand -base64 24   # ADMIN_SECRET
 ```
 
-#### Option C: SQLite (lightweight production)
+Then start it:
 
-```typescript
-import type { IKeyValueStore } from "../lib/kv-store";
-import Database from "better-sqlite3";
-
-export class SQLiteStore implements IKeyValueStore {
-  private db: Database.Database;
-
-  constructor(dbPath: string) {
-    this.db = new Database(dbPath);
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS kv (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        expires_at INTEGER
-      )
-    `);
-  }
-
-  async get(key: string): Promise<string | null> {
-    const row = this.db.prepare(
-      "SELECT value FROM kv WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)"
-    ).get(key, Date.now()) as { value: string } | undefined;
-    return row?.value ?? null;
-  }
-
-  async put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void> {
-    const expiresAt = options?.expirationTtl
-      ? Date.now() + options.expirationTtl * 1000
-      : null;
-    this.db.prepare(
-      "INSERT OR REPLACE INTO kv (key, value, expires_at) VALUES (?, ?, ?)"
-    ).run(key, value, expiresAt);
-  }
-
-  async delete(key: string): Promise<void> {
-    this.db.prepare("DELETE FROM kv WHERE key = ?").run(key);
-  }
-
-  async list(options: { prefix: string; cursor?: string }): Promise<{
-    keys: Array<{ name: string }>;
-    list_complete: boolean;
-    cursor?: string;
-  }> {
-    const rows = this.db.prepare(
-      "SELECT key FROM kv WHERE key LIKE ? AND (expires_at IS NULL OR expires_at > ?)"
-    ).all(`${options.prefix}%`, Date.now()) as Array<{ key: string }>;
-    return {
-      keys: rows.map((r) => ({ name: r.key })),
-      list_complete: true,
-    };
-  }
-}
+```bash
+docker compose up -d --build
+docker compose ps          # app should become "healthy"
+docker compose logs app
 ```
 
-### 2. Build an `AppEnv`
+Open `https://<your domain>/docs/admin/preflight`, sign in with `ADMIN_SECRET`, and run the checks. Then [connect Claude](https://github.com/Lolnut/DOMCP4Acumatica#connecting-claude) to `https://<your domain>/mcp`.
 
-Construct the portable environment from your config source (env vars, config file, etc.):
+## Settings
 
-```typescript
-import type { AppEnv } from "./types/acumatica";
-import { InMemoryStore } from "./platform/in-memory-store";
-// or: import { RedisStore } from "./platform/redis-store";
+`.env` holds the settings and secrets; [`.env.example`](https://github.com/Lolnut/DOMCP4Acumatica/blob/main/.env.example) describes each one. After changing it, run `docker compose up -d` (`restart` does not reload it). The server checks its settings at startup and prints every problem it finds.
 
-const store = new InMemoryStore();
-// or: const store = new RedisStore(new Redis(process.env.REDIS_URL));
+Keep values in single quotes, so that a `$` is not expanded.
 
-const appEnv: AppEnv = {
-  ACUMATICA_URL: process.env.ACUMATICA_URL!,
-  ACUMATICA_TENANT: process.env.ACUMATICA_TENANT!,
-  ACUMATICA_ENDPOINT_VERSION: process.env.ACUMATICA_ENDPOINT_VERSION || "25.200.001",
-  ACUMATICA_MAX_RECORDS: process.env.ACUMATICA_MAX_RECORDS || "1000",
-  ACUMATICA_CLIENT_ID: process.env.ACUMATICA_CLIENT_ID!,
-  ACUMATICA_CLIENT_SECRET: process.env.ACUMATICA_CLIENT_SECRET!,
-  COOKIE_ENCRYPTION_KEY: process.env.COOKIE_ENCRYPTION_KEY!,
-  // Optional host/tenant guard (README → "Host/tenant guard for sandbox
-  // copies"). Copy all four: leaving ACUMATICA_PRODUCTION_HOST out turns it off.
-  ACUMATICA_ENVIRONMENT: process.env.ACUMATICA_ENVIRONMENT,
-  ACUMATICA_PRODUCTION_HOST: process.env.ACUMATICA_PRODUCTION_HOST,
-  ACUMATICA_SANDBOX_HOSTS: process.env.ACUMATICA_SANDBOX_HOSTS,
-  ACUMATICA_PRODUCTION_TENANT: process.env.ACUMATICA_PRODUCTION_TENANT,
-  // Per-user rate limits, resolved once at startup: store override → env var →
-  // built-in default (3 concurrent / 40 per minute / 2000 ms queue wait). Omit
-  // the field entirely and `withRateLimit()` applies those same built-ins — but
-  // then the limits are not configurable at runtime, so resolve them here.
-  rateLimits: await resolveRateLimits(store, process.env),
-  store,
-  tokenProvider,  // see step 2b
-};
+Redaction patterns, record and rate limits, and the write switch can also be changed at `/docs/admin/settings`. Those values override `.env` and apply to the next request.
+
+## Schema and documentation indexes (optional)
+
+The [schema tools](schema-discovery) and [documentation tools](documentation-tools) need index files built on your own machine. Copy the section text before the catalog that refers to it, then restart:
+
+```bash
+rsync -r .index/docs-chunks root@<droplet>:/path/to/DOMCP4Acumatica/data/index/
+rsync .index/*.json root@<droplet>:/path/to/DOMCP4Acumatica/data/index/
+ssh root@<droplet> 'cd /path/to/DOMCP4Acumatica && chown -R 1000:1000 data/index && docker compose restart app'
 ```
 
-`resolveRateLimits()` (`src/lib/config.ts`) reads `config:rate_limit_max_concurrent`, `config:rate_limit_max_per_minute`, and `config:rate_limit_queue_wait_ms` from your `IKeyValueStore`, falling back to the `ACUMATICA_MAX_CONCURRENT` / `ACUMATICA_MAX_PER_MINUTE` / `ACUMATICA_RATE_LIMIT_QUEUE_WAIT_MS` env vars. A zero or non-numeric value falls back to the built-in default rather than being taken literally, so one bad config entry can't lock every user out. Because the values are read once, a change applies to newly-constructed sessions — call it again per session (as the Cloudflare DO does in `init()`) if you want mid-flight reconfiguration.
+## Backups
 
-### 2b. Implement `ITokenProvider` (token-refresh serialization)
-
-`AppEnv` requires a `tokenProvider: ITokenProvider` (`src/lib/token-provider.ts`) — a `getAccessToken(username)` that returns a fresh access token. **This must serialize refreshes per user.** Acumatica's IdentityServer rotates the refresh token on every use, so two concurrent refreshes of the same user's token race: the loser submits an already-rotated token and is rejected. On Cloudflare a per-user Durable Object provides the lock for free; self-hosted you supply your own.
-
-The shared `refreshAcumaticaToken(config, refreshToken, username)` helper (exported from `src/auth/acumatica-oauth.ts`) does the HTTP call + transient-vs-permanent classification; your provider only needs to add storage + a per-user lock around it. Sketch with a Redis lock:
-
-```typescript
-import type { ITokenProvider, TokenResult } from "./lib/token-provider";
-import { refreshAcumaticaToken, type AcumaticaTokenConfig } from "./auth/acumatica-oauth";
-
-// cfg.target = pickAcumaticaTargetEnv(appEnv) (src/lib/acumatica-target.ts):
-// ACUMATICA_URL plus the host/tenant guard's variables, so the refresh is guarded too.
-class LockingTokenProvider implements ITokenProvider {
-  constructor(private store: IKeyValueStore, private redis: Redis, private cfg: AcumaticaTokenConfig & { cookieKey: string }) {}
-
-  async getAccessToken(username: string): Promise<TokenResult> {
-    // 1. read stored token; if access token has >60s life, return { status: "ok", accessToken }
-    // 2. acquire a per-user lock (e.g. SET lock:{username} NX PX 10000, spin/back-off if held)
-    // 3. re-read inside the lock (another holder may have just refreshed)
-    // 4. call refreshAcumaticaToken(this.cfg, decrypt(stored.refresh_token), username)
-    //    - "ok"        → persist new (encrypted) token, return { status: "ok", accessToken }
-    //    - "reauth"    → return { status: "reauth", message }
-    //    - "transient" → return { status: "transient", message }
-    // 5. release the lock
-  }
-}
+```bash
+docker compose exec -T app node backup.mjs
 ```
 
-The CF reference implementation is `src/platform/do-token-provider.ts` + `src/token-manager.ts`.
+This saves a consistent copy of the database to `data/backups/` while the server runs, and keeps the newest 14. To run it nightly, add this to root's crontab:
 
-### 3. Wire Up the MCP Server
-
-Use `@modelcontextprotocol/sdk` directly (not the `agents` SDK, which requires Cloudflare DO):
-
-```typescript
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { z } from "zod";
-import express from "express";
-
-// Import the shared getter registry and the utility-tool handlers.
-// These modules are fully portable — they take AppEnv (not the Cloudflare Env)
-// and never touch worker-specific bindings.
-import { GETTER_TOOLS, paramsShape, runGetter } from "./tools/getter-registry";
-import { handleListEntities } from "./tools/entity-list";
-import { handleDescribeEntity } from "./tools/entity-schema";
-import { handleRunInquiry } from "./tools/generic-inquiries";
-import {
-  handleListGenericInquiries,
-  handleDescribeInquiry,
-} from "./tools/generic-inquiry-discovery";
-import { handleClearCache } from "./tools/clear-cache";
-
-const app = express();
-app.use(express.json());
-
-// Create MCP server
-const server = new McpServer({
-  name: "mcp4acumatica",
-  version: "0.30.1",
-});
-
-// Register all 38 per-entity getter tools from the shared registry. This is
-// the same loop used in src/index.ts — adding a new single-record lookup is a
-// new entry in GETTER_TOOLS, not a new server.tool(...) block.
-for (const spec of GETTER_TOOLS) {
-  server.tool(
-    spec.name,
-    spec.description,
-    paramsShape(spec.params),
-    async (args: Record<string, string | undefined>) => {
-      try {
-        const result = await runGetter(spec, appEnv, username, args);
-        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
-      } catch (error) {
-        return { content: [{ type: "text", text: `Error: ${(error as Error).message}` }] };
-      }
-    }
-  );
-}
-
-// Register the 6 utility/discovery tools (acumatica_list_entities,
-// acumatica_describe_entity, acumatica_run_inquiry,
-// acumatica_list_generic_inquiries, acumatica_describe_inquiry,
-// acumatica_clear_cache). Each takes AppEnv + username and ports without
-// modification — copy the corresponding server.tool(...) blocks from
-// src/index.ts (the Zod schemas and descriptions are identical).
-
-// MCP endpoint
-app.post("/mcp", async (req, res) => {
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  await server.connect(transport);
-  await transport.handleRequest(req, res, req.body);
-});
-
-app.listen(3000, () => {
-  console.log("MCP server listening on http://localhost:3000/mcp");
-});
+```
+15 3 * * * cd /path/to/DOMCP4Acumatica && docker compose exec -T app node backup.mjs
 ```
 
-### 4. Handle Authentication
+Copy `data/backups/` and `data/logs/` off the Droplet as well. **Treat backups as secrets:** they contain Acumatica access tokens that are valid for up to an hour, and audit logs that name users and records. Keep a copy of `COOKIE_ENCRYPTION_KEY` elsewhere; without it, the refresh tokens in a backup can't be read.
 
-For the Cloudflare deployment, authentication is handled by `@cloudflare/workers-oauth-provider` + `acumatica-auth-handler.ts`. For self-hosting, you have several options:
+To restore:
 
-#### Option A: No Auth (Single-User / Local)
-
-If running locally or for a single user, you can pre-seed the token store and hardcode the username:
-
-```typescript
-// Pre-seed a token (obtained via Acumatica's OAuth playground or manual flow)
-await store.put("user_token:admin@mycompany.com", JSON.stringify({
-  access_token: "your-access-token",
-  refresh_token: "your-refresh-token",
-  expires_at: Date.now() + 3600 * 1000,
-}));
-
-const username = "admin@mycompany.com";
+```bash
+docker compose stop app
+sudo rm -f data/app.db-wal data/app.db-shm
+sudo cp data/backups/app-<time>.db data/app.db
+sudo chown 1000:1000 data/app.db
+docker compose start app
 ```
 
-#### Option B: Express + Passport (Multi-User)
+Users whose Acumatica token was refreshed after the backup must sign in again. If you lose the database completely, everyone signs in again and the admin settings return to the `.env` values.
 
-Implement the Acumatica OAuth 2.0 authorization code flow using Passport.js or a custom Express middleware. The flow is:
+## Updating
 
-1. Redirect user to `{ACUMATICA_URL}/identity/connect/authorize` with `scope=api openid profile email offline_access` (**`offline_access` is required** — without it Acumatica issues no refresh token, so sessions die when the ~1h access token expires; scopes are sent here in the request, not configured on the Connected Application)
-   - **Keep the scope as `api`, not `api:concurrent_access`.** Under `api`, each access token is a single Acumatica session that closes automatically when the token expires (~1h), so the stateless client (no session-cookie reuse, no logout) never leaks API-user seats. Under `api:concurrent_access`, every cookie-less request counts as a *new* session and exhausts the license's API-user seats in seconds unless you also implement a cookie jar + explicit `/entity/auth/logout`. See [Acumatica Session & License Model](architecture.md#acumatica-session--license-model).
-2. Handle the callback, exchange the code for tokens at `{ACUMATICA_URL}/identity/connect/token`
-3. Store the tokens via `store.put("user_token:{username}", ...)`
-4. Attach the username to the MCP session
-
-The shared `refreshAcumaticaToken()` helper in `src/auth/acumatica-oauth.ts` performs the refresh + transient/permanent classification; your `ITokenProvider` (step 2b) wraps it with per-user serialization. Provided you requested `offline_access`, refresh works for free.
-
-#### Option C: MCP Protocol Auth
-
-The MCP specification supports OAuth 2.1. You can implement the MCP auth flow using libraries like `oidc-provider` for Node.js. This is the most complete option but requires the most setup.
-
----
-
-## Key Patterns in the Codebase
-
-Understanding these patterns will help you wire things up correctly.
-
-### Token Storage Keys
-
-| Key Pattern | Purpose | TTL |
-|-------------|---------|-----|
-| `user_token:{username}` | Per-user Acumatica OAuth tokens | None (refreshed on expiry) |
-| `config:{key}` | Runtime config overrides | None |
-| `cache:schema:{entityName}` | Cached entity schemas | 24 hours |
-| `cache:gi_list` | Cached GI service document | 1 hour |
-| `cache:gi_metadata` | Cached GI OData metadata | 1 hour |
-| `cache:gi_schema:{giName}` | Cached GI field schemas | 1 hour |
-
-The auth handler (Cloudflare-specific) also uses `acumatica_state:{state}` (10 min TTL) and `consent:{id}` (5 min TTL) for OAuth flow state.
-
-### Tool Handler Signature
-
-Every tool handler follows the same pattern:
-
-```typescript
-export async function handleGetXxx(
-  env: AppEnv,
-  acumaticaUsername: string,
-  args: { /* tool-specific params */ }
-): Promise<unknown>
+```bash
+docker compose exec -T app node backup.mjs
+git pull
+docker compose up -d --build
 ```
 
-They create an `AcumaticaClient(env, username)` internally, make HTTP calls to Acumatica, and return unwrapped JSON. They never access storage directly (except the 3 caching/discovery tools which use `getCached`/`setCached` with `env.store`).
+Expect a few seconds of downtime. Logins survive the restart.
 
-### Error Handling
+## Logs
 
-The Cloudflare deployment wraps tool calls in `callTool()` which catches `AcumaticaApiError` and `RateLimitError`, applies field redaction, and formats MCP responses. You'll want to replicate this wrapper:
+- **Audit log:** `data/logs/YYYY-MM-DD.ndjson` (UTC dates), searchable at `/docs/admin/logs`. It is kept forever unless you set `AUDIT_LOG_RETENTION_DAYS`.
+- **Server output:** `docker compose logs -f app`. Docker keeps the last 50 MB.
 
-```typescript
-import { AcumaticaApiError } from "./lib/acumatica-client";
-import { RateLimitError, rateLimitEnvelope } from "./lib/rate-limiter";
-import { redactFields } from "./lib/redact";
+## Running a second instance
 
-async function callTool(fn: () => Promise<unknown>) {
-  try {
-    const result = await fn();
-    const { data, redactedFields } = redactFields(result);
-    return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
-  } catch (error) {
-    // Rate-limit rejections get a structured envelope rather than a bare error
-    // string. Given only "limit reached, retry shortly", a model typically
-    // retries instantly, rewords the request, or substitutes another tool --
-    // and may report the throttle to the user as an Acumatica outage. The
-    // envelope carries an exact `retryAfterSeconds`, states that Acumatica was
-    // never contacted, and says to retry the same request unchanged.
-    if (error instanceof RateLimitError) {
-      return {
-        content: [{ type: "text", text: JSON.stringify(rateLimitEnvelope(error), null, 2) }],
-      };
-    }
-    const message = error instanceof AcumaticaApiError ? error.message
-      : error instanceof Error ? error.message
-      : "An unexpected error occurred.";
-    return { content: [{ type: "text", text: `Error: ${message}` }] };
-  }
-}
+To serve another Acumatica instance, such as a sandbox, use a separate Droplet with its own `.env`, data folder and `COOKIE_ENCRYPTION_KEY`. If the sandbox is a copy of your live site, turn on the [host/tenant guard](https://github.com/Lolnut/DOMCP4Acumatica#hosttenant-guard-for-sandbox-copies-optional) on both.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| `app` restarts and logs `Invalid configuration` | Fix the settings it lists in `.env`, then `docker compose up -d` |
+| `EACCES` or `unable to open database file` | The data folder isn't owned by uid 1000: `sudo chown -R 1000:1000 data` |
+| Certificate errors | DNS doesn't point at the Droplet yet, or port 80 or 443 is blocked. See `docker compose logs proxy` |
+| `Unknown host` (421) | The browser used a name other than `PUBLIC_HOST` |
+| Acumatica reports an invalid redirect URI | The Connected Application needs exactly `https://<PUBLIC_HOST>/callback` |
+| Schema or documentation tools missing | Index files are missing or unreadable in `data/index`. Restart the app, then reconnect the client |
+
+## Local development
+
+Needs Node.js 24.
+
+```bash
+npm ci
+cp .env.example .env     # fill in, and set PUBLIC_URL='http://localhost:8080'
+npm run dev
 ```
 
-Consider also emitting a `rate_limit_hit` audit entry here (`logRateLimit()` in `src/lib/logger.ts`) as the Cloudflare deployment does. Without it, throttling is indistinguishable from genuine Acumatica failures in your logs, which is the data you need to tell "the caps are too tight" from "one client is looping."
+Add `http://localhost:8080/callback` to a Connected Application in a sandbox tenant.
 
----
-
-## Docker Deployment Example
-
-```dockerfile
-FROM node:20-alpine
-WORKDIR /app
-COPY package*.json ./
-RUN npm ci --production
-COPY src/ ./src/
-COPY tsconfig.json ./
-RUN npx tsc
-EXPOSE 3000
-CMD ["node", "dist/server.js"]
+```bash
+npm run typecheck
+npm test                 # unit tests
+npm run test:e2e         # builds the server and runs it against a fake Acumatica
 ```
-
-```yaml
-# docker-compose.yml
-services:
-  mcp:
-    build: .
-    ports:
-      - "3000:3000"
-    environment:
-      - ACUMATICA_URL=https://yourcompany.acumatica.com
-      - ACUMATICA_TENANT=Production
-      - ACUMATICA_ENDPOINT_VERSION=25.200.001
-      - ACUMATICA_MAX_RECORDS=1000
-      - ACUMATICA_CLIENT_ID=your-client-id
-      - ACUMATICA_CLIENT_SECRET=your-client-secret
-      - COOKIE_ENCRYPTION_KEY=your-random-hex-key
-      - REDIS_URL=redis://redis:6379
-    depends_on:
-      - redis
-  redis:
-    image: redis:7-alpine
-    volumes:
-      - redis-data:/data
-volumes:
-  redis-data:
-```
-
----
-
-## FAQ
-
-**Q: Do I need to copy all 36 tool files?**
-A: Yes, but they work as-is. No modifications needed. Just import them and register each tool with your MCP server using the same Zod schemas from the Cloudflare `index.ts`.
-
-**Q: Can I use only some tools?**
-A: Absolutely. Each tool file is independent. Import only what you need.
-
-**Q: What about the admin console?**
-A: The admin console (`src/admin/admin-handler.ts`) is Cloudflare-specific and optional. For self-hosted, manage config via environment variables or direct store writes.
-
-**Q: What about the access gate and consent?**
-A: These are implemented in `src/auth/acumatica-auth-handler.ts` (CF-specific). For self-hosted, you can implement equivalent checks in your auth middleware, or skip them for trusted environments.
-
-**Q: Does `expirationTtl` matter for my store implementation?**
-A: Yes for caching (prevents stale data) and OAuth state (security). For tokens, TTL is not used -- expiration is handled by checking `expires_at` in the stored token JSON. If your store doesn't support automatic expiration, you can handle it in the `get()` method (check timestamp, return null if expired).
-
-**Q: Will the token refresh work without Cloudflare?**
-A: Yes. `getAcumaticaTokenForUser()` in `src/auth/acumatica-oauth.ts` uses `AppEnv` and standard `fetch()` (through the host/tenant guard's `acumaticaFetch()`). It reads/writes tokens via `env.store` and calls Acumatica's token endpoint directly. Fully portable.

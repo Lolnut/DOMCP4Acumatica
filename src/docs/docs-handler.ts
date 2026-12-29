@@ -7,7 +7,7 @@ import { marked } from "marked";
 import type { Env } from "../types/acumatica";
 import { adminApp } from "../admin/admin-handler";
 
-// Import markdown files as text modules (wrangler Text rule)
+// Import markdown files as text modules (esbuild text loader, see scripts/build.mjs)
 import readmeContent from "../../README.md";
 import toolRefContent from "../../docs/tool-reference.md";
 import examplePromptsContent from "../../docs/example-prompts.md";
@@ -35,7 +35,7 @@ const pages: DocPage[] = [
   { slug: "schema-discovery", title: "Schema Knowledge", content: schemaDiscoveryContent },
   { slug: "documentation-tools", title: "Documentation Tools", content: documentationToolsContent },
   { slug: "architecture", title: "Architecture", content: architectureContent },
-  { slug: "self-hosting-guide", title: "Self-Hosting", content: selfHostingContent },
+  { slug: "self-hosting-guide", title: "Deployment", content: selfHostingContent },
   { slug: "upgrading-acumatica", title: "Upgrading Acumatica", content: upgradingContent },
   { slug: "changelog", title: "Changelog", content: changelogContent },
 ];

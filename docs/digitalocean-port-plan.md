@@ -1,6 +1,6 @@
 # Port plan: Cloudflare Workers to a DigitalOcean Droplet
 
-Status: proposed. Nothing here is implemented yet.
+Status: steps 1 to 6 are done, and step 7 is done locally. Not yet tested: a real Droplet, a real Acumatica tenant, and logging in from a real MCP client. To deploy, follow the [deployment guide](self-hosting-guide.md). This file records the reasons behind the design.
 
 ## Target
 
@@ -14,7 +14,7 @@ One Droplet running Docker Compose. One Node process: token-refresh locks and co
 
 ## Decisions
 
-| Area | Now | Planned |
+| Area | Before | After |
 |---|---|---|
 | OAuth server | `@cloudflare/workers-oauth-provider` | **Keep the same library**, bundled for Node with a small shim. No rewrite of token, PKCE or client-registration logic. |
 | MCP endpoint | `McpAgent` Durable Object | MCP SDK web-standard HTTP transport, stateless: a new server object per request |
@@ -33,7 +33,7 @@ A throwaway test ran the OAuth library on Node with in-memory SQLite and the sta
 
 ## Security work the move requires
 
-Cloudflare currently provides these protections. Each needs a replacement and a test.
+Cloudflare provided these protections. Each needs a replacement and a test.
 
 1. **Outbound request forgery.** Claude identifies itself with a metadata URL that the server fetches. Cloudflare blocks private addresses for us. On a Droplet, that fetch must refuse private, loopback and link-local addresses (including `169.254.169.254`, the Droplet metadata service), check the address actually connected to, and refuse redirects. The library's safety flag must not be set without this in place.
 2. **Client IP.** The admin login throttle trusts `cf-connecting-ip`, which anyone could forge on a Droplet. Use only the address Caddy sets.
@@ -51,8 +51,6 @@ Cloudflare currently provides these protections. Each needs a replacement and a 
 5. **Packaging.** Dockerfile, Compose file, Caddyfile, `.env.example`, health check, and backup and restore instructions.
 6. **Remove Cloudflare.** Delete Wrangler config, Durable Objects, KV and R2 adapters, `setup.sh`, `install.sh` and the deploy button. Rewrite the README setup, self-hosting guide and architecture docs.
 7. **Verify.** Existing tests, an end-to-end test against a fake Acumatica, and a container run locally. Then a sandbox tenant and a real Claude connection.
-
-Steps 1 to 6 and the local part of step 7 need nothing from you.
 
 ## Needed before going live
 

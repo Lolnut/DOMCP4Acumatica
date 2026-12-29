@@ -1,8 +1,9 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Probes every Acumatica touch-point the worker needs, plus the OAuth
+ * Probes every Acumatica touch-point the server needs, plus the OAuth
  * error-code mapping used by `/callback` to render a targeted failure
  * page. Every check converts errors to `fail` results so callers can
  * render without try/catch.
@@ -55,7 +56,7 @@ function required(name: string, value: string | undefined): PreflightCheck {
     name,
     status: "fail",
     detail: "Not set.",
-    remediation: `Set ${name} via wrangler.jsonc \`vars\` (non-sensitive) or \`wrangler secret put ${name}\` (sensitive).`,
+    remediation: `Set ${name} in .env, then run \`docker compose up -d\`.`,
   };
 }
 
@@ -99,7 +100,7 @@ export async function checkReachable(
       name,
       status: "fail",
       detail: `Network error: ${res.error}`,
-      remediation: `Verify ACUMATICA_URL (${url}) is correct and reachable from Cloudflare. Check DNS, TLS, and that the instance is running.`,
+      remediation: `Verify ACUMATICA_URL (${url}) is correct and reachable from this server. Check DNS, TLS, and that the instance is running.`,
     };
   }
   return { name, status: "pass", detail: `HTTP ${res.status} (any HTTP response means DNS + TLS are OK).` };

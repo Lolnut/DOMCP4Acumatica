@@ -1,0 +1,5 @@
+# These run or are read inside Linux containers.
+Dockerfile text eol=lf
+Caddyfile text eol=lf
+*.yaml text eol=lf
+.env.example text eol=lf

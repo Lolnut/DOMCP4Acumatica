@@ -1,17 +1,18 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import type { IKeyValueStore } from "./kv-store";
 
 /**
- * Lightweight KV-backed cache for Acumatica metadata (entity schemas, GI lists).
+ * Lightweight cache for Acumatica metadata (entity schemas, GI lists).
  * All keys are prefixed with "cache:" to avoid collisions in the shared TOKEN_STORE namespace.
  */
 
 const KEY_PREFIX = "cache:";
 
 /**
- * Retrieve a cached value from KV. Returns null on miss or parse error.
+ * Retrieve a cached value. Returns null on miss or parse error.
  */
 export async function getCached<T>(kv: IKeyValueStore, key: string): Promise<T | null> {
   try {
@@ -24,7 +25,7 @@ export async function getCached<T>(kv: IKeyValueStore, key: string): Promise<T |
 }
 
 /**
- * Store a value in KV with an expiration TTL (in seconds).
+ * Store a value with an expiration TTL (in seconds).
  */
 export async function setCached(kv: IKeyValueStore, key: string, data: unknown, ttlSeconds: number): Promise<void> {
   try {

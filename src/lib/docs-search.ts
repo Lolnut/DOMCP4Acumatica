@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -7,7 +8,7 @@
  * scripts/build-docs-index.mjs.
  *
  * The catalog deliberately holds only heading breadcrumbs + Form IDs — no
- * body text — so it stays small enough to memoize per isolate (the corpus
+ * body text — so it stays small enough to memoize (the corpus
  * itself is ~40 MB; chunk text lives in bounded `docs-chunks/*` blobs fetched
  * on demand by the get tool). Search therefore matches section headings and
  * Form IDs, not body text; Acumatica's headings are descriptive enough that

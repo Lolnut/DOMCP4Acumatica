@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import type { AppEnv } from "../types/acumatica";
@@ -22,10 +23,11 @@ import { loadGiMetadata } from "./gi-metadata";
  * data, so it's built from whoever's token is in hand and cached for everyone.
  *
  * Caching:
- *  - KV key `cache:gi_registry`, written with a long TTL so the last-good copy
+ *  - Stored as `cache:gi_registry`, written with a long TTL so the last-good copy
  *    survives well past the freshness window (durable last-good).
  *  - `builtAt` drives freshness: older than REGISTRY_FRESH_SECONDS → rebuild.
- *  - Per-isolate memo bounds work to at most one build attempt per isolate.
+ *  - In-process memo: a fresh registry is reused until it goes stale. After a
+ *    failed build, the next attempt waits REBUILD_RETRY_SECONDS.
  *
  * Failure handling (fail-closed once active): a failed rebuild keeps serving the
  * cached last-good registry. Only a genuine absence (never built, or the build
@@ -43,6 +45,7 @@ const REGISTRY_CACHE_KEY = "gi_registry";
  */
 const FEED_MAX_PAGES = 10;
 const REGISTRY_FRESH_SECONDS = 3600; // rebuild when older than 1h
+const REBUILD_RETRY_SECONDS = 60; // wait between attempts while no fresh registry can be built
 const REGISTRY_DURABLE_TTL = 7 * 24 * 3600; // last-good survives 7 days of failed/absent rebuilds
 
 // Feed GI names (the two registry inquiries). Kept here, not in the leaf gate
@@ -58,22 +61,26 @@ interface ODataValue<T> {
   value: T[];
 }
 
-// Per-isolate memo. `attempted` ensures at most one build attempt per isolate
-// even when the result is null (gate inactive) or a stale-but-unrebuildable
-// last-good.
-let memo: { attempted: boolean; registry: GiRegistry | null } = {
-  attempted: false,
-  registry: null,
-};
+// This process runs for weeks, so the memo has to expire: otherwise a GI tagged
+// or untagged in Acumatica would never reach the gate, and one failed build (say,
+// by a user who can't read the feed GIs) would leave the gate inactive for good.
+let memo: { registry: GiRegistry | null; checkedAt: number } | null = null;
+let building: Promise<GiRegistry | null> | null = null;
+
+function memoIsUsable(): boolean {
+  if (!memo) return false;
+  if (memo.registry && isFresh(memo.registry)) return true;
+  return Date.now() - memo.checkedAt < REBUILD_RETRY_SECONDS * 1000;
+}
 
 /**
- * Drop the per-isolate memo so the next getGiRegistry() re-reads KV and, if
- * needed, rebuilds. Called by acumatica_clear_cache: without it, clearing the
- * KV entry is a no-op for the life of the isolate, because getGiRegistry()
- * checks the memo before it ever looks at KV.
+ * Drop the memo so the next getGiRegistry() re-reads the store and, if needed,
+ * rebuilds. Called by acumatica_clear_cache: getGiRegistry() checks the memo
+ * first, so clearing only the stored copy would have no effect.
  */
 export function resetGiRegistryMemo(): void {
-  memo = { attempted: false, registry: null };
+  memo = null;
+  building = null;
 }
 
 function isFresh(reg: GiRegistry): boolean {
@@ -88,13 +95,26 @@ function isFresh(reg: GiRegistry): boolean {
  * failure degrades to the cached last-good, or null.
  */
 export async function getGiRegistry(env: AppEnv, acumaticaUsername: string): Promise<GiRegistry | null> {
-  if (memo.attempted) return memo.registry;
-
-  const cached = await getCached<GiRegistry>(env.store, REGISTRY_CACHE_KEY);
-  if (cached && isFresh(cached)) {
-    memo = { attempted: true, registry: cached };
-    return cached;
+  if (memoIsUsable()) return memo!.registry;
+  // Share one build between concurrent requests.
+  if (!building) {
+    const build = loadOrBuild(env, acumaticaUsername)
+      .then((registry) => {
+        // Skip if the cache was cleared while this build was running.
+        if (building === build) memo = { registry, checkedAt: Date.now() };
+        return registry;
+      })
+      .finally(() => {
+        if (building === build) building = null;
+      });
+    building = build;
   }
+  return building;
+}
+
+async function loadOrBuild(env: AppEnv, acumaticaUsername: string): Promise<GiRegistry | null> {
+  const cached = await getCached<GiRegistry>(env.store, REGISTRY_CACHE_KEY);
+  if (cached && isFresh(cached)) return cached;
 
   // Stale or absent → attempt a rebuild with the caller's token.
   let built: GiRegistry | null = null;
@@ -106,14 +126,12 @@ export async function getGiRegistry(env: AppEnv, acumaticaUsername: string): Pro
 
   if (built) {
     await setCached(env.store, REGISTRY_CACHE_KEY, built, REGISTRY_DURABLE_TTL);
-    memo = { attempted: true, registry: built };
     return built;
   }
 
   // Build failed (or feeds not accessible). Serve the cached last-good if we
   // have one — keeps the gate enforced rather than flapping to inactive.
-  memo = { attempted: true, registry: cached ?? null };
-  return memo.registry;
+  return cached ?? null;
 }
 
 async function buildRegistry(env: AppEnv, acumaticaUsername: string): Promise<GiRegistry> {

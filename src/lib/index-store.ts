@@ -1,21 +1,16 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import type { AppEnv } from "../types/acumatica";
 
 /**
- * Loader for the schema-knowledge indexes (schema / DAC / GI) backed by
- * `AppEnv.indexStore` (CF: R2). Indexes are immutable for the lifetime of a
- * deploy, so a parsed copy is memoized per isolate — the first tool call in an
- * isolate pays the R2 fetch + JSON.parse, subsequent calls are free.
- *
- * Returns `null` when no blob store is bound or the named index is absent,
- * which the tool layer turns into a "build the index" hint and which drives
- * conditional registration of the DAC / GI tools.
+ * Loader for the schema and docs indexes in `AppEnv.indexStore`. The parsed
+ * copy is kept for the life of the process, so replacing an index file needs a
+ * restart. Returns `null` when the index is absent.
  */
 
-// Per-isolate parse cache. Keyed by index name. `null` is a real cached value
-// meaning "checked, not present" so we don't re-hit R2 on every miss.
+// Keyed by index name.
 const cache = new Map<string, unknown>();
 
 export async function loadIndex<T>(env: AppEnv, name: string): Promise<T | null> {
@@ -29,11 +24,12 @@ export async function loadIndex<T>(env: AppEnv, name: string): Promise<T | null>
       parsed = null; // unreadable / malformed index → treat as absent
     }
   }
-  cache.set(name, parsed);
+  // A miss is not cached, so an index added later is picked up.
+  if (parsed !== null) cache.set(name, parsed);
   return parsed;
 }
 
-/** Cheap existence probe used at init() for conditional tool registration. */
+/** Cheap existence probe used at startup of each MCP request for conditional tool registration. */
 export async function indexExists(env: AppEnv, name: string): Promise<boolean> {
   if (cache.get(name) != null) return true;
   if (!env.indexStore) return false;
@@ -50,13 +46,13 @@ export const INDEX_KEYS = {
   giExamples: "gi-examples-index.json",
   // Docs catalog only — the companion docs-chunks/* part blobs are fetched
   // directly (bounded cache in tools/docs-tools.ts), NOT via loadIndex():
-  // its per-isolate memo never evicts, and caching every part would
+  // its memo never evicts, and caching every part would
   // accumulate the entire ~40 MB documentation corpus in memory.
   docs: "docs-index.json",
 } as const;
 
 // The GI registry is deliberately absent from INDEX_KEYS: unlike these
-// immutable, offline-built R2 indexes it's a KV-cached artifact
+// immutable, offline-built files it's a cached artifact
 // (cache:gi_registry) rebuilt lazily on demand from the feed GIs with the
 // requesting user's token. Its cache-key constant lives in gi-registry-build.ts
 // (REGISTRY_CACHE_KEY); the pure gate logic in gi-registry.ts stays a

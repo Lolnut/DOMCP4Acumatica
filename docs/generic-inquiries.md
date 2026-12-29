@@ -159,10 +159,10 @@ Until at least one GI is tagged and the feeds are readable, the gate stays inact
   afterwards, and 91 previously-withheld column descriptions began delivering. **Do compare
   `$metadata` before and after** — a caption that does *not* match the current property name
   renames a live API field and will break existing queries.
-- **Caching / refresh.** The registry is KV-cached (`cache:gi_registry`) with ~1-hour
+- **Caching / refresh.** The registry is cached (`cache:gi_registry`) with ~1-hour
   freshness and rebuilt lazily on the next request when stale. Force an immediate rebuild
-  with `acumatica_clear_cache` (no argument, or `target=gi`). Registry edits take effect on
-  the next Durable Object instance (minutes), like other runtime config.
+  with `acumatica_clear_cache` (no argument, or `target=gi`). If a build fails, the server
+  tries again after a minute.
 
 ## Parameterized GIs
 

@@ -34,11 +34,7 @@ entities/fields).
 
 ## 2. Update `ACUMATICA_ENDPOINT_VERSION`
 
-- **Production:** edit `wrangler.jsonc` `vars.ACUMATICA_ENDPOINT_VERSION`
-  (the local copy is `skip-worktree`d) and `npx wrangler deploy`. Or change it in the
-  Cloudflare dashboard (**Workers & Pages → mcp4acumatica → Settings → Variables and
-  Secrets**) — Cloudflare redeploys on save.
-- **Adopters:** same var, via dashboard or `setup.sh` (which substitutes it).
+Set it in `.env`, then run `docker compose up -d`.
 
 ## 3. Rebuild the schema-knowledge index
 
@@ -49,14 +45,11 @@ from the instance's `swagger.json`. After an upgrade it is stale until rebuilt.
 ```bash
 # Export the new spec to the repo root as swagger.json:
 #   {ACUMATICA_URL}/entity/Default/{NEW_VERSION}/swagger.json
-npm run build-index      # rebuilds .index/schema-index.json and uploads it to R2
+npm run build-schema-index      # rebuilds .index/schema-index.json
 ```
 
-`setup.sh` does this automatically after deploy when `swagger.json` is present. The tools
-keep working through the rebuild (they just describe the old shape until the new index
-lands). No redeploy is needed for an index refresh — the next Durable Object instance picks
-up the new R2 object (the parsed index is memoized per isolate, so reconnect/allow idle
-recycle to force a fresh read).
+Copy the file to `data/index/` on the server and restart the app
+([commands](self-hosting-guide)). The tools describe the old shape until then.
 
 ### 3b. Rebuild the documentation index (if you use the documentation tools)
 
@@ -77,7 +70,7 @@ matching your target release and point the script at `Documentation/`:
 git clone --depth 1 --branch 2026R1 \
   https://github.com/Acumatica/Acumatica-AI-Resources.git acumatica-docs-2026R1
 npm run build-docs-index -- acumatica-docs-2026R1/Documentation 2026R1
-npm run upload-index
+# then copy .index/ to the server and restart (see the deployment guide)
 ```
 
 This set is DITA-converted rather than PDF-converted, which makes it the better input:
@@ -112,9 +105,8 @@ for releases predating the repo's first publication (August 2026).
 ```bash
 # Download the new release's Markdown documentation set from Acumatica's
 # Beacon Portal (https://beacon.acumatica.com/ — sign in with your customer
-# portal credentials), then:
+# portal credentials), then build, copy .index/ to the server and restart:
 npm run build-docs-index -- path/to/new-release-docs-folder
-npm run upload-index
 ```
 
 Since 2026 R2 the Beacon download is a per-topic export too (one file per help topic,
@@ -123,38 +115,37 @@ HTML field tables), split across several zips: the main help export (named
 and the developer release notes. The two help exports overlap; merge them into one folder
 before ingesting.
 
-**Building for a second worker.** When a separate worker serves another instance (for
+**Building for a second deployment.** When a separate server serves another instance (for
 example a release sandbox ahead of an upgrade), build that release into its own folder
-and upload it to that worker's index bucket, so the production index is untouched.
+and copy it to that server, so the production index is untouched.
 If that instance is a SaaS sandbox copy of the live site (same tenant names and client
-ids), turn on the host/tenant guard on both workers (README → "Host/tenant guard for
-sandbox copies"), and when you repoint the sandbox worker at a new sandbox, update its
+ids), turn on the host/tenant guard on both servers (README → "Host/tenant guard for
+sandbox copies"), and when you repoint the sandbox server at a new sandbox, update its
 `ACUMATICA_SANDBOX_HOSTS` with `ACUMATICA_URL`:
 
 ```bash
 npm run build-docs-index -- path/to/2026R2 --out .index/2026R2
 node scripts/build-schema-index.mjs swagger-26R2.json --out .index/2026R2
-node scripts/upload-indexes.mjs --dir .index/2026R2 --bucket <that worker's index bucket>
 ```
 
 > **Licensing (both options).** The documentation is licensed, not open content. In the
 > GitHub repo the `Documentation/` directory is explicitly **excluded** from that repo's
 > GPLv3 and carries an all-rights-reserved notice; being publicly readable does not make
-> it redistributable. Keep the built index private (that is what the `INDEX_STORE` R2
-> bucket and the gitignored `.index/` folder are for) and never commit the source corpus
+> it redistributable. Keep the built index private (that is why `.index/` and
+> `data/` are gitignored) and never commit the source corpus
 > or the index to a public repository.
 
 > **Release skew.** Index the release your *instance* runs, not the newest one published.
 > A 2026 R1 index served against a 2025 R2 tenant will describe screens and fields the
 > instance does not have.
 
-Same no-redeploy semantics as the schema index. See
+See
 [Documentation Tools](documentation-tools) for details.
 
 ## 4. Clear the runtime metadata cache
 
 Live schema (`$adHocSchema`), the GI list, inferred GI field schemas, **and the GI tool
-registry** (`cache:gi_registry`) are cached in KV (24 h / 1 h / ~1 h freshness). After an
+registry** (`cache:gi_registry`) are cached (24 h / 1 h / ~1 h freshness). After an
 upgrade these can be stale (renamed fields, new GIs, changed `$metadata` types).
 
 - Run the `acumatica_clear_cache` tool with no argument (clears everything), **or**
@@ -203,7 +194,7 @@ parameterized GI:
 
 ## 5. Re-run preflight
 
-Visit `/docs/admin/preflight` and run the diagnostic (or `setup.sh` runs it automatically).
+Visit `/docs/admin/preflight` and run the diagnostic.
 The unauthenticated checks confirm:
 
 - `ACUMATICA_URL` reachable + OIDC discovery,
@@ -323,7 +314,7 @@ shared `runGetter()` handler. To add one:
    tool: `docs/tool-reference.md`, `src/docs/docs-handler.ts` nav brand, the architecture diagram
    in `CLAUDE.md`, and this guide's tool tallies. Add a `CHANGELOG.md` entry.
 5. **Type-check and smoke test.** `npx tsc --noEmit`, deploy, then call the new tool once and
-   reconnect the Claude.ai connector if the tool list looks stale (it caches per DO session).
+   reconnect the Claude.ai connector if the tool list looks stale (clients cache it).
 
 ## 8. Update version strings & tag prefix
 
@@ -334,7 +325,7 @@ The release tag prefix tracks the **targeted Acumatica release**: `25R2-X.Y.Z`. 
 - `CLAUDE.md` — Project Overview (Current tag), Architecture diagram ("Acumatica 25R2 SaaS")
 - `README.md` — intro ("Acumatica ERP 2025 R2"), Architecture diagram, prerequisites
 - `docs/architecture.md`, `docs/tool-reference.md`
-- `package.json` `version`, `src/index.ts` McpServer version, `src/docs/docs-handler.ts`
+- `package.json` `version`, `src/mcp-server.ts` McpServer version, `src/docs/docs-handler.ts`
   nav brand
 - `CHANGELOG.md` — new entry
 
@@ -344,9 +335,9 @@ The release tag prefix tracks the **targeted Acumatica release**: `25R2-X.Y.Z`. 
 
 ## 9. Deploy & smoke test
 
-`npx wrangler deploy`, then confirm the live nav brand shows the new MCP version and a
+Update the server (`git pull && docker compose up -d --build`), then confirm the live nav brand shows the new MCP version and a
 couple of tools respond. Existing Claude.ai connections may cache the old tool list —
-reconnect to force a fresh `init()`.
+reconnect to refresh it.
 
 ---
 

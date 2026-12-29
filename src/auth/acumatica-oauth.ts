@@ -1,19 +1,19 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import type { AppEnv } from "../types/acumatica";
 // Explicit `.ts` so this module stays loadable by `node --test` (see tsconfig.json).
 import { acumaticaFetch, type AcumaticaTargetEnv } from "../lib/acumatica-target.ts";
 
-/** Write-side TTL for the per-user token record (30 days). Shared so the
- *  callback seed, KV write-through, and DO storage all agree. */
+/** Write-side TTL for the per-user token record (30 days). */
 export const USER_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
 
 /**
  * Thrown when the user's Acumatica authorization is permanently gone and the
  * only recovery is a fresh login: no stored token, no refresh token, or a 4xx
- * from IdentityServer (rotated/expired/revoked refresh token). The DO catches
- * this in `callTool` and revokes the user's MCP grant so the next `/mcp`
+ * from IdentityServer (rotated/expired/revoked refresh token). `callTool` catches
+ * this and revokes the user's MCP grant so the next `/mcp`
  * request 401s and the client silently re-runs OAuth.
  *
  * A transient refresh failure (network error, IdentityServer 5xx/429) is NOT
@@ -47,10 +47,8 @@ export type RefreshOutcome =
  * Exchange a refresh token for a fresh access+refresh token pair.
  *
  * This is the ONLY place the refresh HTTP call and its transient-vs-permanent
- * classification live. It does no storage — the caller (the per-user
- * TokenManager DO, or a self-hosted lock holder) owns persistence and
- * serialization. Returns a discriminated outcome instead of throwing so the
- * result survives a DO RPC boundary.
+ * classification live. It does no storage — the caller (LocalTokenManager) owns persistence and
+ * serialization. Returns a discriminated outcome instead of throwing.
  *
  * Classification keys off HTTP status, NOT the OAuth error string: Acumatica
  * returns a 400 whose body doesn't reliably parse to `invalid_grant`, so
@@ -130,7 +128,7 @@ export async function refreshAcumaticaToken(
 
 /**
  * Get an Acumatica access token for a specific user. Delegates to the
- * platform's token provider (CF: per-user TokenManager DO), which serializes
+ * platform's token provider, which serializes
  * refresh across all of the user's concurrent sessions so they can't race on
  * IdentityServer's rotate-on-use refresh tokens.
  *

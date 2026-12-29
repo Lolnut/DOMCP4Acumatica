@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import { Hono } from "hono";
@@ -12,15 +13,16 @@ import {
   type PreflightCheck,
 } from "../lib/preflight";
 import { pickAcumaticaTargetEnv } from "../lib/acumatica-target";
-import { DOTokenProvider } from "../platform/do-token-provider";
+import type { IKeyValueStore } from "../lib/kv-store";
+import { CLIENT_IP_HEADER } from "../lib/client-ip";
 import { logAdminAction } from "../lib/logger";
 
 // ── Session cookie + CSRF helpers ─────────────────────────────────
 //
-// Sessions are KV-backed (`admin_session:<id>` → `{csrf, createdAt}`). The
+// Sessions are stored server-side (`admin_session:<id>` → `{csrf, createdAt}`). The
 // cookie carries only an opaque session id + expiry + HMAC signature;
 // nothing authoritative lives in the cookie alone. On logout or "revoke
-// all sessions" we simply delete the KV record and every outstanding
+// all sessions" we simply delete the record and every outstanding
 // cookie is instantly useless. Signing uses COOKIE_ENCRYPTION_KEY, not
 // ADMIN_SECRET, so rotating the admin password never inadvertently
 // invalidates a signing key — revocation is explicit.
@@ -39,7 +41,7 @@ const SESSION_KV_PREFIX = "admin_session:";
 // Admin login throttling. The admin console is the only gate on runtime
 // config and audit logs, so a weak or leaked ADMIN_SECRET would otherwise
 // be brute-forceable against an unlocked endpoint. Track failures per
-// client IP in KV; after LOGIN_FAIL_THRESHOLD consecutive failures within
+// client IP; after LOGIN_FAIL_THRESHOLD consecutive failures within
 // the window, reject with 429 until the window elapses. Successful login
 // clears the counter.
 const LOGIN_FAIL_PREFIX = "admin_login_fail:";
@@ -48,14 +50,11 @@ const LOGIN_FAIL_THRESHOLD = 5;
 const LOGIN_FAIL_DELAY_MS = 1000; // minimum response time for any failure
 
 function getClientIp(c: { req: { header(name: string): string | undefined } }): string {
-  return (
-    c.req.header("cf-connecting-ip") ||
-    c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
-    "unknown"
-  );
+  // Set by app.ts from the connection; anything the caller sent is discarded.
+  return c.req.header(CLIENT_IP_HEADER) || "unknown";
 }
 
-async function recordLoginFailure(kv: KVNamespace, ip: string): Promise<number> {
+async function recordLoginFailure(kv: IKeyValueStore, ip: string): Promise<number> {
   const key = `${LOGIN_FAIL_PREFIX}${ip}`;
   const raw = await kv.get(key);
   const count = (raw ? parseInt(raw, 10) : 0) + 1;
@@ -63,12 +62,12 @@ async function recordLoginFailure(kv: KVNamespace, ip: string): Promise<number> 
   return count;
 }
 
-async function getLoginFailures(kv: KVNamespace, ip: string): Promise<number> {
+async function getLoginFailures(kv: IKeyValueStore, ip: string): Promise<number> {
   const raw = await kv.get(`${LOGIN_FAIL_PREFIX}${ip}`);
   return raw ? parseInt(raw, 10) : 0;
 }
 
-async function clearLoginFailures(kv: KVNamespace, ip: string): Promise<void> {
+async function clearLoginFailures(kv: IKeyValueStore, ip: string): Promise<void> {
   await kv.delete(`${LOGIN_FAIL_PREFIX}${ip}`);
 }
 
@@ -83,7 +82,7 @@ interface ValidatedSession {
 }
 
 async function createSession(
-  kv: KVNamespace,
+  kv: IKeyValueStore,
   signingKey: string
 ): Promise<{ sessionCookie: string; csrfCookie: string }> {
   const sessionId = crypto.randomUUID();
@@ -109,7 +108,7 @@ async function createSession(
 async function validateSession(
   cookieHeader: string | undefined,
   signingKey: string,
-  kv: KVNamespace
+  kv: IKeyValueStore
 ): Promise<ValidatedSession | null> {
   const cookies = parseCookies(cookieHeader);
   const session = cookies[SESSION_COOKIE];
@@ -133,12 +132,12 @@ async function validateSession(
   }
 }
 
-async function deleteSession(kv: KVNamespace, sessionId: string): Promise<void> {
+async function deleteSession(kv: IKeyValueStore, sessionId: string): Promise<void> {
   await kv.delete(`${SESSION_KV_PREFIX}${sessionId}`);
 }
 
 /** Delete every outstanding admin session (used when rotating admin secret). */
-async function revokeAllSessions(kv: KVNamespace): Promise<number> {
+async function revokeAllSessions(kv: IKeyValueStore): Promise<number> {
   let deleted = 0;
   let cursor: string | undefined;
   do {
@@ -306,7 +305,7 @@ function renderAdminPage(title: string, activeTab: string, bodyHtml: string): st
       margin-left: 8px;
       vertical-align: middle;
     }
-    .source-kv { background: #dbeafe; color: #1e40af; }
+    .source-saved { background: #dbeafe; color: #1e40af; }
     .source-env { background: #dcfce7; color: #166534; }
     .source-default { background: #f1f5f9; color: #555; }
 
@@ -449,14 +448,14 @@ adminApp.get("/login", (c) => {
 adminApp.post("/login", async (c) => {
   const secret = c.env.ADMIN_SECRET;
   if (!secret) {
-    return c.html(renderLoginPage("Admin access is not configured. Set ADMIN_SECRET via wrangler secret put."), 503);
+    return c.html(renderLoginPage("Admin access is not configured. Set ADMIN_SECRET in .env and restart."), 503);
   }
 
   const kv = c.env.TOKEN_STORE;
   const ip = getClientIp(c);
 
   // Throttle gate — before reading the password. Once the threshold is hit,
-  // every attempt from this IP 429s until the window elapses in KV.
+  // every attempt from this IP 429s until the window elapses.
   const prior = await getLoginFailures(kv, ip);
   if (prior >= LOGIN_FAIL_THRESHOLD) {
     return c.html(
@@ -510,7 +509,7 @@ adminApp.post("/login", async (c) => {
   return new Response(null, { status: 302, headers });
 });
 
-// Logout handler — deletes the session record in KV so a stolen cookie
+// Logout handler — deletes the session record so a stolen cookie
 // is instantly useless even before its expiry.
 adminApp.post("/logout", async (c) => {
   const signingKey = c.env.COOKIE_ENCRYPTION_KEY;
@@ -581,9 +580,9 @@ adminApp.get("/settings", async (c) => {
     const kvValue = await kv.get(`config:${cfg.key}`);
     const envValue = envLookup[cfg.envVar];
     const effectiveValue = kvValue ?? envValue ?? "";
-    const source = kvValue !== null ? "kv" : envValue ? "env" : "default";
+    const source = kvValue !== null ? "saved" : envValue ? "env" : "default";
     const badge = `<span class="source-badge source-${source}">${source.toUpperCase()}</span>`;
-    // With no KV override and no env var the box is empty, which reads as
+    // With no saved value and no env var the box is empty, which reads as
     // "unset/zero" rather than "the built-in default applies" — show the
     // built-in as a placeholder so the effective value is always visible.
     const placeholder =
@@ -605,7 +604,7 @@ adminApp.get("/settings", async (c) => {
 
   const html = `
     <h1>Settings</h1>
-    <p>Runtime configuration stored in KV. Changes take effect when the next MCP session starts (DOs recycle within minutes on idle).</p>
+    <p>Settings saved here override the server's environment variables. Changes apply to the next request.</p>
     <div id="settings-alert"></div>
     ${rows}
     <hr style="margin:32px 0;border:0;border-top:1px solid var(--border, #e2e8f0)">
@@ -625,7 +624,7 @@ adminApp.get("/settings", async (c) => {
           body: JSON.stringify({ key, value })
         });
         const data = await res.json();
-        showAlert(data.ok ? 'Setting saved. Changes apply on next MCP session.' : 'Error: ' + data.error, data.ok ? 'success' : 'error');
+        showAlert(data.ok ? 'Setting saved.' : 'Error: ' + data.error, data.ok ? 'success' : 'error');
         if (data.ok) setTimeout(() => location.reload(), 800);
       }
       async function resetSetting(key) {
@@ -674,7 +673,7 @@ adminApp.get("/settings/api", async (c) => {
     const envValue = envLookup[cfg.envVar];
     result[cfg.key] = {
       value: kvValue ?? envValue ?? "",
-      source: kvValue !== null ? "kv" : envValue ? "env" : "default",
+      source: kvValue !== null ? "saved" : envValue ? "env" : "default",
     };
   }
 
@@ -756,7 +755,7 @@ adminApp.post("/sessions/revoke-all", async (c) => {
 // the descriptions are still sitting correctly in Acumatica. This page is the
 // missing signal: which GIs were refused, why, and what it cost.
 //
-// Reads the CACHED registry from KV only. No Acumatica request, no borrowed
+// Reads the CACHED registry only. No Acumatica request, no borrowed
 // user token, nothing in Acumatica's audit trail.
 
 adminApp.get("/gi-alignment", (c) => {
@@ -847,14 +846,14 @@ adminApp.get("/gi-alignment/api", async (c) => {
 // ── Preflight page ───────────────────────────────────────────────
 //
 // On-demand diagnostic that exercises every Acumatica touch-point the
-// worker needs at runtime (reachability, OIDC discovery, Connected App
+// server needs at runtime (reachability, OIDC discovery, Connected App
 // credentials, tenant path, endpoint version). Purely admin-facing — does
 // not send data anywhere, just issues probes and reports pass/fail.
 
 adminApp.get("/preflight", (c) => {
   const html = `
     <h1>Preflight</h1>
-    <p>Exercises the Acumatica + deployment wiring and reports any misconfigured values. Run this after changes to <code>wrangler.jsonc</code>, Connected App settings, or Acumatica roles.</p>
+    <p>Exercises the Acumatica + deployment wiring and reports any misconfigured values. Run this after changes to <code>.env</code>, Connected App settings, or Acumatica roles.</p>
     <div id="preflight-alert"></div>
     <button class="btn btn-primary" onclick="runPreflight()">Run checks</button>
     <div id="preflight-results" style="margin-top:20px">
@@ -989,7 +988,7 @@ adminApp.get("/preflight/api", async (c) => {
  * not it exists — a typo'd tenant or version looked identical to a correct one
  * and was reported as `pass`. Preflight has no token of its own (no user by
  * design, and client_credentials is disabled on the Connected App), so this route
- * borrows a *user's* stored token via the same TokenManager DO the MCP tools use.
+ * borrows a *user's* stored token via the same token manager the MCP tools use.
  *
  * That is a real capability, so it is deliberately constrained: POST + CSRF (not
  * a GET that could be triggered by a link), admin session required by the
@@ -1029,7 +1028,7 @@ adminApp.post("/preflight/authed-checks", async (c) => {
       return c.json({ ok: false, error: `${guard.detail} No request was made.` }, 400);
     }
 
-    const tokenResult = await new DOTokenProvider(c.env.TOKEN_MANAGER).getAccessToken(username);
+    const tokenResult = await c.env.TOKEN_MANAGER.getAccessToken(username);
     if (tokenResult.status !== "ok") {
       // Don't leak the provider's message verbatim; map to the two cases an
       // admin can act on.
@@ -1069,7 +1068,7 @@ adminApp.get("/logs", (c) => {
 
   const html = `
     <h1>Logs</h1>
-    <p>View logs from R2 (Logpush) with long-term retention.</p>
+    <p>Audit log. Dates are UTC.</p>
     <div class="filters">
       <div class="form-group">
         <label>Start Date</label>
@@ -1087,6 +1086,7 @@ adminApp.get("/logs", (c) => {
           <option value="acumatica_http_call">Acumatica HTTP Call</option>
           <option value="tool_error">Tool Error</option>
           <option value="auth_event">Auth Event</option>
+          <option value="admin_action">Admin Action</option>
           <option value="field_redaction">Field Redaction</option>
           <option value="rate_limit_hit">Rate Limit Hit</option>
           <option value="write_mutation">Write Mutation</option>
@@ -1188,7 +1188,6 @@ adminApp.get("/logs", (c) => {
           if (currentPage > 0) pag += '<button class="btn btn-secondary btn-sm" onclick="loadLogs(' + (currentPage - 1) + ')">Previous</button> ';
           pag += 'Page ' + (currentPage + 1);
           if (data.hasMore) pag += ' <button class="btn btn-secondary btn-sm" onclick="loadLogs(' + (currentPage + 1) + ')">Next</button>';
-          pag += ' <span style="color:var(--text-muted);font-size:12px;margin-left:12px">' + data.totalEntries + ' entries from ' + data.filesRead + ' log file(s)</span>';
           document.getElementById('logs-pagination').innerHTML = pag;
 
           if (data.timedOut) {
@@ -1209,31 +1208,6 @@ adminApp.get("/logs", (c) => {
 
 // ── Log reading helpers ──────────────────────────────────────────
 
-/** List R2 objects matching date-scoped prefixes, with a hard cap. */
-async function listObjectsByDateRange(
-  bucket: R2Bucket,
-  prefixes: string[],
-  maxObjects: number
-): Promise<R2Object[]> {
-  const objects: R2Object[] = [];
-  for (const prefix of prefixes) {
-    if (objects.length >= maxObjects) break;
-    let cursor: string | undefined;
-    do {
-      const listed = await bucket.list({
-        prefix,
-        cursor,
-        limit: Math.min(1000, maxObjects - objects.length),
-      });
-      for (const obj of listed.objects) {
-        objects.push(obj);
-      }
-      cursor = listed.truncated ? listed.cursor : undefined;
-    } while (cursor && objects.length < maxObjects);
-  }
-  return objects;
-}
-
 /** Generate date strings YYYY-MM-DD from start to end inclusive. */
 function dateRange(startDate: string, endDate: string): string[] {
   const dates: string[] = [];
@@ -1244,56 +1218,6 @@ function dateRange(startDate: string, endDate: string): string[] {
     d.setUTCDate(d.getUTCDate() + 1);
   }
   return dates;
-}
-
-/**
- * Read an R2 object and parse NDJSON lines into structured log entries.
- * Detects gzip via either the object's HTTP content-encoding header or a
- * filename suffix — filename alone is fragile because Logpush can be
- * configured to upload gzipped content without a `.gz` suffix.
- */
-async function parseLogObject(r2Obj: R2ObjectBody, key: string): Promise<Record<string, unknown>[]> {
-  const encoding = r2Obj.httpMetadata?.contentEncoding?.toLowerCase() ?? "";
-  const suffixGzip = key.endsWith(".gz") || key.endsWith(".json.gz") || key.endsWith(".log.gz");
-  const isGzip = encoding === "gzip" || suffixGzip;
-
-  let text: string;
-  if (isGzip) {
-    const ds = new DecompressionStream("gzip");
-    const decompressed = r2Obj.body.pipeThrough(ds);
-    text = await new Response(decompressed).text();
-  } else {
-    text = await r2Obj.text();
-  }
-
-  const entries: Record<string, unknown>[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const entry = JSON.parse(line);
-      // Logpush wraps events — extract our structured logs from the Logs array
-      if (entry.Logs && Array.isArray(entry.Logs)) {
-        for (const logGroup of entry.Logs) {
-          if (logGroup.Message && Array.isArray(logGroup.Message)) {
-            for (const msg of logGroup.Message) {
-              try {
-                const parsed = JSON.parse(msg);
-                if (parsed.type) entries.push(parsed);
-              } catch {
-                // Not JSON — skip
-              }
-            }
-          }
-        }
-      } else if (entry.type) {
-        // Direct structured log entry (DO-written logs)
-        entries.push(entry);
-      }
-    } catch {
-      // Skip malformed lines
-    }
-  }
-  return entries;
 }
 
 /** Check if a log entry matches the active filters. */
@@ -1315,101 +1239,38 @@ function matchesFilters(
   return true;
 }
 
-// Logs API — reads NDJSON files from R2 (Logpush + DO-written)
-// Uses streaming server-side pagination: reads only enough files to
-// fill one page of filtered results, then stops. Prevents timeouts.
-adminApp.get("/logs/api", async (c) => {
-  const bucket = c.env.mcp4acumatica_logs;
-  if (!bucket) {
-    return c.json({ error: "Log bucket not configured. Add R2 binding to wrangler.jsonc." }, 500);
-  }
+// Logs API. Reads backwards from the newest entry and stops once the requested
+// page is full, so a wide date range stays cheap.
+const LOG_SEARCH_BUDGET_MS = 20_000;
 
+adminApp.get("/logs/api", async (c) => {
   const startDate = c.req.query("startDate") || new Date().toISOString().split("T")[0];
   const endDate = c.req.query("endDate") || startDate;
   const filterType = c.req.query("type") || "";
   const filterUsername = (c.req.query("username") || "").toLowerCase();
   const filterTool = (c.req.query("tool") || "").toLowerCase();
-  const page = parseInt(c.req.query("page") || "0", 10);
-  const pageSize = Math.min(parseInt(c.req.query("pageSize") || "25", 10), 200);
+  const page = Math.max(0, parseInt(c.req.query("page") || "0", 10) || 0);
+  const pageSize = Math.min(Math.max(1, parseInt(c.req.query("pageSize") || "25", 10) || 25), 200);
 
   try {
-    const dates = dateRange(startDate, endDate);
-    const maxObjects = 1000;
-
-    // Build date-scoped prefixes for both DO logs and Logpush logs
-    const prefixes: string[] = [];
-    for (const d of dates) {
-      prefixes.push(`do-logs/${d}/`);           // DO-written tool logs
-      prefixes.push(`${d.replace(/-/g, "")}/`); // Logpush YYYYMMDD/ format
-    }
-
-    // List objects using prefix-scoped queries
-    const scopedObjects = await listObjectsByDateRange(bucket, prefixes, maxObjects);
-
-    // Sort by upload time descending (newest first)
-    scopedObjects.sort((a, b) => (b.uploaded?.getTime() || 0) - (a.uploaded?.getTime() || 0));
-
-    // Streaming pagination: read files in parallel batches, filter
-    // incrementally, and stop once we have enough entries to fill the
-    // requested page plus one extra (to detect hasMore). A wall-clock
-    // budget bounds the work on rare filters (a specific username that
-    // matches nothing would otherwise scan the full 1000-object cap
-    // sequentially and blow past the CPU time limit).
-    const filtered: Record<string, unknown>[] = [];
-    let filesRead = 0;
-    let timedOut = false;
-    const batchSize = 25;
-    const needEntries = (page + 1) * pageSize + 1;
-    const startedAt = Date.now();
-    const TIME_BUDGET_MS = 20_000;
-
-    for (let i = 0; i < scopedObjects.length; i += batchSize) {
-      if (Date.now() - startedAt > TIME_BUDGET_MS) {
-        timedOut = true;
-        break;
-      }
-      const batch = scopedObjects.slice(i, i + batchSize);
-      const results = await Promise.all(
-        batch.map(async (obj) => {
-          const r2Obj = await bucket.get(obj.key);
-          if (!r2Obj) return [];
-          return parseLogObject(r2Obj, obj.key);
-        })
-      );
-      for (const entries of results) {
-        for (const entry of entries) {
-          if (matchesFilters(entry, filterType, filterUsername, filterTool)) {
-            filtered.push(entry);
-          }
-        }
-      }
-      filesRead += batch.length;
-
-      if (filtered.length >= needEntries) break;
-    }
-
-    // Sort by timestamp descending
-    filtered.sort((a, b) => {
-      const ta = new Date((a.timestamp as string) || 0).getTime();
-      const tb = new Date((b.timestamp as string) || 0).getTime();
-      return tb - ta;
+    const start = page * pageSize;
+    const { entries, filesRead, timedOut } = await c.env.AUDIT_LOG.query({
+      dates: dateRange(startDate, endDate),
+      matches: (entry) => matchesFilters(entry, filterType, filterUsername, filterTool),
+      // One more than the page needs, to tell whether there is a next page.
+      limit: start + pageSize + 1,
+      timeBudgetMs: LOG_SEARCH_BUDGET_MS,
     });
 
-    // Paginate
-    const start = page * pageSize;
-    const pageEntries = filtered.slice(start, start + pageSize);
-    const hasMore = filtered.length > start + pageSize;
-
     return c.json({
-      logs: pageEntries,
-      hasMore,
-      totalEntries: filtered.length,
+      logs: entries.slice(start, start + pageSize),
+      hasMore: entries.length > start + pageSize,
       filesRead,
       page,
       pageSize,
       timedOut,
       ...(timedOut
-        ? { note: `Search time budget exceeded after ${filesRead} files; results may be incomplete. Narrow the date range or add a filter to drill in.` }
+        ? { note: "The search took too long, so results may be incomplete. Narrow the date range." }
         : {}),
     });
   } catch (err) {

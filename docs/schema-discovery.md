@@ -47,33 +47,34 @@ have — so we don't reproduce it as a tool.
 
 ## Building the schema index
 
-The schema-knowledge tools (except the GI explainer, which is stateless) read a
-`schema-index.json` blob from the `INDEX_STORE` R2 bucket. It's built from your instance's
+The schema-knowledge tools (except the GI explainer, which is stateless) read
+`schema-index.json` from the server's `data/index/` folder. It's built from your instance's
 `swagger.json` — your own contract-API description, including your customizations.
 
 ```bash
 # 1. Export your instance's OpenAPI spec to the repo root as swagger.json
 #    (from /entity/Default/<version>/swagger.json on your Acumatica instance).
-# 2. Build the index and upload it to R2:
-npm run build-index          # = build-schema-index + upload-index
+# 2. Build .index/schema-index.json:
+npm run build-schema-index
 ```
 
-`setup.sh` runs this automatically after deploy when `swagger.json` is present. If the
+Copy the file to `data/index/` on the server and restart the app
+([commands](self-hosting-guide)). If the
 index is absent, the three schema tools don't register (so they never error), and
 `acumatica_explain_gi_xml` still works on its own.
 
-Rebuild and re-upload whenever your endpoint version or customizations change, then
+Rebuild and copy it again whenever your endpoint version or customizations change, then
 reconnect the MCP client so the tool list refreshes.
 
-A second worker serving another instance (for example a release sandbox) binds its own
-index bucket. Build that instance's index into a separate folder and upload it there:
-`node scripts/build-schema-index.mjs swagger-26R2.json --out .index/2026R2`, then
-`node scripts/upload-indexes.mjs --dir .index/2026R2 --bucket <that worker's index bucket>`.
+A second deployment serving another instance (for example a release sandbox) needs its own
+index. Build it into a separate folder with
+`node scripts/build-schema-index.mjs swagger-26R2.json --out .index/2026R2` and copy that
+folder's contents to the other server.
 
 ## Privacy / licensing posture
 
 - The ingestion **scripts** (`scripts/build-*.mjs`) are part of the open-source repo
   (Apache-2.0) — they're our original code.
-- The **generated indexes** are gitignored (`.index/`) and live only in your private R2
-  bucket. `swagger.json` is your instance's API description; future DAC/GI indexes are
+- The **generated indexes** are gitignored (`.index/`) and live only on your
+  machine and server. `swagger.json` is your instance's API description; future DAC/GI indexes are
   built from sources you're licensed to access. Nothing third-party is redistributed.

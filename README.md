@@ -4,7 +4,7 @@
 
 > **Disclaimer:** This project is an independent, community-built integration and is **not affiliated with, endorsed by, or supported by Acumatica, Inc.** "Acumatica" is a registered trademark of Acumatica, Inc. Use of the Acumatica name and API is for interoperability purposes only.
 
-A remote [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that connects Claude to [Acumatica ERP](https://www.acumatica.com) 2025 R2. Runs on Cloudflare Workers with per-user OAuth authentication against your Acumatica instance.
+A remote [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that connects Claude to [Acumatica ERP](https://www.acumatica.com) 2025 R2. Runs in Docker on your own server, such as a DigitalOcean Droplet, with per-user OAuth authentication against your Acumatica instance.
 
 Each user authenticates with their own Acumatica credentials. Their Acumatica role controls which records they can access. The MCP server additionally requires a specific Acumatica role for access, shows a consent interstitial, and automatically redacts sensitive fields before data reaches the AI model.
 
@@ -20,7 +20,7 @@ Each user authenticates with their own Acumatica credentials. Their Acumatica ro
 - **Pagination refusal** -- list/query tools return a structured `{ truncated, paginationSupported: false, actionRequired }` envelope when results hit the record cap, instructing the AI to ask the user for a narrower filter rather than calling the tool again
 - **Structured audit logging** -- all tool invocations, auth events, and field redactions are logged
 - **Admin console** -- web-based admin interface at `/docs/admin` for viewing logs and managing runtime settings without redeploying
-- **Long-term log retention** -- R2-backed log storage via Cloudflare Logpush with searchable log viewer
+- **Long-term log retention** -- audit logs are kept as daily files on the server, with a searchable log viewer
 
 ## Architecture
 
@@ -29,14 +29,14 @@ Claude (claude.ai / Desktop / API)
     |
     v  MCP over streamable-http
 +----------------------------------+
-|  Cloudflare Worker               |
+|  Node server (Docker, Caddy TLS) |
 |  OAuth 2.1 Provider              |
 |    /authorize -> Acumatica login |
 |    /callback  <- Acumatica       |
 |    (access gate + OIDC userinfo) |
 |    /consent   -> AI data consent |
 |    /token, /register (DCR)       |
-|    /mcp -> McpAgent DO (51 tools)|
+|    /mcp -> MCP server (51 tools) |
 +---------------+------------------+
                 |  Bearer token (per-user)
                 v
@@ -47,140 +47,43 @@ Claude (claude.ai / Desktop / API)
 
 ## Prerequisites
 
-- [Node.js](https://nodejs.org) >= 18
-- A [Cloudflare](https://cloudflare.com) account (Workers paid plan for Durable Objects)
+- A Linux server with Docker and the Compose plugin, such as a DigitalOcean Droplet
+- A domain name that points at that server
 - An Acumatica 2025 R2 instance with:
   - A **Connected Application** configured in SM303010 with the **Authorization Code** OAuth 2.0 flow (scopes are sent by the server in the request, not configured on the app)
-  - A redirect URI pointing to your worker's `/callback` endpoint
+  - A redirect URI of `https://<your-domain>/callback`
   - An **`MCPAccess` Generic Inquiry** (SM208000) -- a trivial canary GI with **Expose via OData** enabled; the login access gate checks whether the user can read it (see [Architecture docs](docs/architecture.md) for details). The GI name is configurable via `ACUMATICA_CANARY_GI`.
   - A way to restrict who can read that GI -- a marker **`MCP Access` role** (SM201005) assigned only to permitted users is the recommended approach
 
 ## Setup
 
-There are three install paths. All three rely on the same Acumatica-side prerequisites — finish those first (see "[Acumatica-side configuration](#acumatica-side-configuration)" below) regardless of which path you pick.
+1. Finish the [Acumatica-side configuration](#acumatica-side-configuration) below.
+2. On the server:
 
-| Path | Best for | Terminal needed? |
-|------|----------|------------------|
-| **A. Deploy to Cloudflare button** | Adopters who want a fully GUI install | No |
-| **B. One-line installer** | Developers who already have `git` / `node` / `npm` | Yes (one command) |
-| **C. Manual setup** | Anyone who wants to inspect each step | Yes |
+   ```bash
+   git clone https://github.com/Lolnut/DOMCP4Acumatica.git
+   cd DOMCP4Acumatica
+   mkdir -p data/index && sudo chown -R 1000:1000 data && sudo chmod 700 data
+   cp .env.example .env && chmod 600 .env   # then edit .env
+   docker compose up -d --build
+   ```
 
-### Path A — Deploy to Cloudflare button (no terminal)
+3. Open `https://<your-domain>/docs/admin/preflight`, sign in with your `ADMIN_SECRET`, and run the checks. They name any setting that is wrong.
+4. [Connect Claude](#connecting-claude).
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Lolnut/DOMCP4Acumatica)
-
-The button forks this repo to your GitHub account, reads `wrangler.jsonc`, auto-creates the KV namespace and R2 bucket, prompts for secrets, and deploys. Step-by-step:
-
-1. **Click the button.** Cloudflare will ask you to sign in (or create an account) and authorize a GitHub fork.
-2. **Confirm bindings.** You'll be prompted to create KV namespaces **twice** — once for the `TOKEN_STORE` binding (app data: tokens, OAuth state, cache, config, admin sessions) and once for `OAUTH_KV` (used internally by the OAuth library). This is expected: they're two separate bindings and never share keys.
-
-   > ⚠️ **Give the two namespaces _different_ names** (e.g. `mcp4acumatica-app` for `TOKEN_STORE` and `mcp4acumatica-oauth` for `OAUTH_KV`). Cloudflare auto-provisioning derives the default title from the Worker name, so **both fields default to `mcp4acumatica` — and creating two namespaces with the same title fails** with *"Cannot provision a KV Namespace with the title … because it already exists."* If you already hit that error, a half-finished namespace was left behind: go to **Storage & Databases → KV** and delete the orphaned `mcp4acumatica` namespace, then retry with two distinct names. (Cloudflare's GUI auto-provisioning can't point both bindings at one namespace, and config can't pre-set distinct titles — so two separate namespaces with distinct names is the way. If the GUI keeps failing, use a terminal install path below: `setup.sh` creates one namespace and binds both to it.)
-
-   The R2 buckets (`mcp4acumatica-logs`, `mcp4acumatica-index`) are created the same way, but their names are fixed in `wrangler.jsonc` so they don't collide.
-3. **Set secrets.** When prompted, paste:
-   - `ACUMATICA_CLIENT_ID` — from your Connected Application (SM303010)
-   - `ACUMATICA_CLIENT_SECRET` — from the same screen
-   - `COOKIE_ENCRYPTION_KEY` — open your browser console on any page and run:
-     ```js
-     [...crypto.getRandomValues(new Uint8Array(32))].map(b => b.toString(16).padStart(2,'0')).join('')
-     ```
-     Copy the resulting 64-character hex string.
-   - `ADMIN_SECRET` — any password you'll remember (protects the `/docs/admin` console). Generate one with `[...crypto.getRandomValues(new Uint8Array(24))].map(b => b.toString(16).padStart(2,'0')).join('')` if you don't have a preference.
-4. **Deploy.** Cloudflare connects the fork to Workers Builds and pushes the first deployment.
-5. **Update the Acumatica vars.** After the deploy completes, open `Workers & Pages → mcp4acumatica → Settings → Variables and Secrets` in the Cloudflare dashboard and edit:
-   - `ACUMATICA_URL` (e.g. `https://yourcompany.acumatica.com`)
-   - `ACUMATICA_TENANT` (your login company)
-   - Optionally `ACUMATICA_MAX_RECORDS`, `ACUMATICA_CANARY_GI`, `REDACT_PATTERNS`, `REDACT_SKIP`
-   Click **Save and Deploy** — Cloudflare redeploys with the new values.
-6. **Add a redirect URI to your Connected Application.** Your worker is now reachable at `https://mcp4acumatica.<your-account>.workers.dev`. Add `https://<that-host>/callback` to the redirect URIs in Acumatica's SM303010 screen. (To use a custom domain instead, see "[Custom domain](#custom-domain-optional)" below.)
-7. **Test the deploy.** Visit `https://<your-host>/docs/admin/preflight`, log in with your `ADMIN_SECRET`, and run the preflight diagnostic. It probes Acumatica connectivity, the OIDC discovery endpoint, the Connected App credentials, the tenant path, and the contract API version — any misconfiguration is called out by name.
-
-After this point Claude can connect (see "[Connecting Claude](#connecting-claude)" below).
-
-### Path B — One-line installer (terminal)
-
-If you already have `git`, `node`, and `npm`, run:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Lolnut/DOMCP4Acumatica/main/install.sh | bash
-```
-
-This clones the repo, installs dependencies, and runs `./setup.sh`. The setup script prompts for the Acumatica values you must supply (URL, tenant, Connected App client ID and secret), auto-generates the crypto secrets, creates the KV namespace and R2 bucket, uploads secrets, deploys, and then runs the preflight check.
-
-If you prefer to inspect the script first:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Lolnut/DOMCP4Acumatica/main/install.sh -o install.sh
-less install.sh   # read it
-bash install.sh   # then run
-```
-
-### Path C — Manual setup (terminal)
-
-#### 1. Clone and install
-
-```bash
-git clone https://github.com/Lolnut/DOMCP4Acumatica.git
-cd DOMCP4Acumatica
-npm install
-```
-
-#### 2. Create KV namespace
-
-```bash
-npx wrangler kv namespace create TOKEN_STORE
-```
-
-Note the namespace ID from the output — you'll paste it into `wrangler.jsonc` next. The same ID is used for both the `TOKEN_STORE` and `OAUTH_KV` bindings.
-
-#### 3. Configure wrangler
-
-`wrangler.jsonc` is tracked in the repo as the deploy template. Edit it in place and fill in:
-
-- The KV namespace ID from step 2 (both `TOKEN_STORE` and `OAUTH_KV` bindings — same id)
-- `ACUMATICA_URL` — your Acumatica instance URL (e.g. `https://yourcompany.acumatica.com`)
-- `ACUMATICA_TENANT` — your Acumatica company/tenant name
-
-To keep your local values out of `git status` (so you can still pull updates without conflicts):
-
-```bash
-git update-index --skip-worktree wrangler.jsonc
-```
-
-#### 4. Set secrets
-
-```bash
-npx wrangler secret put ACUMATICA_CLIENT_ID
-npx wrangler secret put ACUMATICA_CLIENT_SECRET
-npx wrangler secret put COOKIE_ENCRYPTION_KEY      # use `openssl rand -hex 32`
-npx wrangler secret put ADMIN_SECRET                # any password — protects /docs/admin
-```
-
-#### 5. Deploy
-
-```bash
-npx wrangler deploy
-```
-
-#### 6. Local development (optional)
-
-```bash
-cp .dev.vars.example .dev.vars
-# Edit .dev.vars with your Acumatica credentials
-npx wrangler dev
-```
+The **[Deployment Guide](docs/self-hosting-guide.md)** covers the firewall, secrets, backups, updates and troubleshooting. Run only one app container per data folder.
 
 ### Acumatica-side configuration
 
-These steps are required regardless of which install path you pick. They can't be automated — Acumatica's API doesn't expose them.
+These steps can't be automated — Acumatica's API doesn't expose them.
 
 #### Connected Application (SM303010)
 
 1. In Acumatica: **System > Integration > Connected Applications (SM303010)**.
 2. Create a new Connected Application.
 3. Set the **OAuth 2.0 Flow** to **Authorization Code**.
-4. Add a redirect URI: `https://<your-worker-url>/callback` (use the `*.workers.dev` hostname or your custom domain).
-5. Note the **Client ID** and **Client Secret** — you'll provide these as secrets during deploy.
+4. Add a redirect URI: `https://<your-domain>/callback`.
+5. Note the **Client ID** and **Client Secret** — they go in `.env`.
 
 > There is no scope field to configure here. OAuth scopes (`api openid profile email offline_access`, including the `offline_access` that makes Acumatica issue refresh tokens) are sent by the MCP server in the authorization request — they aren't set on the Connected Application.
 
@@ -191,7 +94,7 @@ Before a user can access the AI tools, the login flow runs an **access gate**: i
 1. **Create the canary GI:** **System > Customization > Generic Inquiry (SM208000)** → create a GI named `MCPAccess` with any trivial query (a single column from any table is fine). Enable **Expose via OData**.
 2. **Restrict who can read it (recommended: a marker role):** **System > Access Rights > User Roles (SM201005)** → create a role named `MCP Access` with no screen permissions, assign the `MCPAccess` GI only to that role, then assign the role to each user who should have AI assistant access. Any other mechanism that controls OData read access to the GI works too.
 
-> The canary GI name is configurable via the `ACUMATICA_CANARY_GI` variable (default `MCPAccess`). Edit it in the Cloudflare dashboard (`Variables and Secrets`) or in `wrangler.jsonc`.
+> The canary GI name is configurable via the `ACUMATICA_CANARY_GI` variable (default `MCPAccess`). Set it in `.env`.
 
 #### Generic Inquiry exposure to AI (strongly recommended)
 
@@ -201,18 +104,9 @@ The gate is **inactive until you configure it** — the server runs, but with no
 
 > See **[Generic Inquiries](docs/generic-inquiries.md)** for the full rationale, how to decide which GIs to expose, and step-by-step setup.
 
-### Custom domain (optional)
-
-The deploy gives you a `*.workers.dev` hostname out of the box. To attach a branded hostname:
-
-- **Via the Cloudflare dashboard:** `Workers & Pages → mcp4acumatica → Settings → Domains & Routes → Add`. The domain's zone must be on your Cloudflare account.
-- **Via `wrangler.jsonc`:** uncomment the `routes` block at the top of the file, edit `pattern` and `zone_name`, redeploy.
-
-If you change hostnames, remember to add the new `https://<host>/callback` to your Connected Application's redirect URIs in SM303010.
-
 ### Host/tenant guard for sandbox copies (optional)
 
-An Acumatica SaaS sandbox is a copy of your whole live site. It keeps the live tenant's **name** (usually `Production`), its Connected Applications (same client ids and secrets) and its users; only the host name differs. A second deployment pointed at a sandbox can therefore look exactly like production except for `ACUMATICA_URL`, and one wrong host would send it to live data. The guard makes that mistake fail closed. It is **off unless you set `ACUMATICA_PRODUCTION_HOST`**, so existing deployments behave exactly as before. A guard variable that is present but blank is refused rather than read as "off".
+An Acumatica SaaS sandbox is a copy of your whole live site. It keeps the live tenant's **name** (usually `Production`), its Connected Applications (same client ids and secrets) and its users; only the host name differs. A second deployment pointed at a sandbox can therefore look exactly like production except for `ACUMATICA_URL`, and one wrong host would send it to live data. The guard makes that mistake fail closed. It is **off unless you set `ACUMATICA_PRODUCTION_HOST`**, so existing deployments behave exactly as before. A guard variable that is present but blank is refused rather than read as "off", so leave unused ones out of `.env`.
 
 | Variable | Meaning |
 |---|---|
@@ -234,31 +128,31 @@ Every request to Acumatica (the login redirect, the token exchange and refresh, 
 
 Example — production:
 
-```jsonc
-"ACUMATICA_URL": "https://yourcompany.acumatica.com",
-"ACUMATICA_TENANT": "Production",
-"ACUMATICA_ENVIRONMENT": "production",
-"ACUMATICA_PRODUCTION_HOST": "yourcompany.acumatica.com"
+```bash
+ACUMATICA_URL='https://yourcompany.acumatica.com'
+ACUMATICA_TENANT='Production'
+ACUMATICA_ENVIRONMENT='production'
+ACUMATICA_PRODUCTION_HOST='yourcompany.acumatica.com'
 ```
 
-Example — a second worker on the sandbox copy, using the copied `Production` tenant:
+Example — a second deployment on the sandbox copy, using the copied `Production` tenant:
 
-```jsonc
-"ACUMATICA_URL": "https://yourcompany-sandbox.acumatica.com",
-"ACUMATICA_TENANT": "Production",
-"ACUMATICA_ENVIRONMENT": "sandbox",
-"ACUMATICA_PRODUCTION_HOST": "yourcompany.acumatica.com",
-"ACUMATICA_SANDBOX_HOSTS": "yourcompany-sandbox.acumatica.com"
+```bash
+ACUMATICA_URL='https://yourcompany-sandbox.acumatica.com'
+ACUMATICA_TENANT='Production'
+ACUMATICA_ENVIRONMENT='sandbox'
+ACUMATICA_PRODUCTION_HOST='yourcompany.acumatica.com'
+ACUMATICA_SANDBOX_HOSTS='yourcompany-sandbox.acumatica.com'
 ```
 
-Give the sandbox worker its own KV namespace, buckets and `COOKIE_ENCRYPTION_KEY`, and add its `https://<sandbox worker>/callback` to the Connected Application's redirect URIs **in the sandbox** (SM303010).
+Give the sandbox deployment its own server, data folder and `COOKIE_ENCRYPTION_KEY`, and add its `https://<sandbox domain>/callback` to the Connected Application's redirect URIs **in the sandbox** (SM303010).
 
 ## Connecting Claude
 
 ### Claude.ai / Claude Desktop
 
 1. Go to **Settings > Connectors**
-2. Click **Add Connector** and enter the URL: `https://<your-worker-url>/mcp`
+2. Click **Add Connector** and enter the URL: `https://<your-domain>/mcp`
 3. On first use, you'll be redirected to your Acumatica login page
 4. If your account can read the canary GI (i.e. you've been granted access), you'll see a consent page explaining AI data processing
 5. After acknowledging consent, Claude will have access to the tools — 50 by default; the write tool appears only after an administrator enables write tools
@@ -266,12 +160,12 @@ Give the sandbox worker its own KV namespace, buckets and `COOKIE_ENCRYPTION_KEY
 ### Claude Code (CLI)
 
 ```bash
-claude mcp add acumatica-erp --transport streamable-http https://<your-worker-url>/mcp
+claude mcp add acumatica-erp --transport streamable-http https://<your-domain>/mcp
 ```
 
 ### API (via Anthropic SDK)
 
-When using the Anthropic API with MCP, point the MCP client to `https://<your-worker-url>/mcp`. The server supports OAuth 2.1 with Dynamic Client Registration at `/register`.
+When using the Anthropic API with MCP, point the MCP client to `https://<your-domain>/mcp`. The server supports OAuth 2.1 with Dynamic Client Registration at `/register`.
 
 ### Microsoft 365 Copilot (custom federated connector)
 
@@ -279,12 +173,12 @@ Copilot connects through a **custom federated connector** (Microsoft 365 admin c
 
 The connector form takes an OAuth registration ID rather than performing Dynamic Client Registration, so register a client by hand first:
 
-1. **Register an OAuth client with this server.** `POST https://<your-worker-url>/register` with the Teams redirect URI; keep the returned `client_id` and `client_secret`:
+1. **Register an OAuth client with this server.** `POST https://<your-domain>/register` with the Teams redirect URI; keep the returned `client_id` and `client_secret`:
    ```bash
-   curl -s -X POST https://<your-worker-url>/register -H "Content-Type: application/json" -d '{"client_name":"Microsoft 365 Copilot","redirect_uris":["https://teams.microsoft.com/api/platform/v1.0/oAuthRedirect"]}'
+   curl -s -X POST https://<your-domain>/register -H "Content-Type: application/json" -d '{"client_name":"Microsoft 365 Copilot","redirect_uris":["https://teams.microsoft.com/api/platform/v1.0/oAuthRedirect"]}'
    ```
-2. **Register it in the [Teams Developer Portal](https://dev.teams.microsoft.com/)** (**Tools** → **OAuth client registration**): client ID/secret from step 1, authorization endpoint `https://<your-worker-url>/authorize`, token and refresh endpoints `https://<your-worker-url>/token`, PKCE on. Copy the **OAuth client registration ID** it produces.
-3. **Create the connector** in the admin center: base URL `https://<your-worker-url>/mcp`, and paste the registration ID.
+2. **Register it in the [Teams Developer Portal](https://dev.teams.microsoft.com/)** (**Tools** → **OAuth client registration**): client ID/secret from step 1, authorization endpoint `https://<your-domain>/authorize`, token and refresh endpoints `https://<your-domain>/token`, PKCE on. Copy the **OAuth client registration ID** it produces.
+3. **Create the connector** in the admin center: base URL `https://<your-domain>/mcp`, and paste the registration ID.
 4. **Scope the rollout.** A new connector defaults to visible to everyone in the tenant — restrict it right after creating it. Users still need the Acumatica `MCP Access` gate like any other client.
 5. After a server upgrade that changes the tool list, users must disconnect and reconnect the connector in Copilot (**Settings** → **Sources**) to reload it.
 
@@ -412,7 +306,7 @@ Detailed documentation is available in the [`docs/`](docs/) folder:
 - **[Schema Knowledge](docs/schema-discovery.md)** -- Offline schema-discovery tools for building integrations/customizations, and how the schema index is built
 - **[Documentation Tools](docs/documentation-tools.md)** -- Optional search/reading of the official Acumatica documentation (built from the operator's own licensed download; content is never committed or redistributed)
 - **[Architecture](docs/architecture.md)** -- Detailed architecture, OAuth flow, security model, and design decisions
-- **[Self-Hosting Guide](docs/self-hosting-guide.md)** -- How to run the MCP server on Node.js or other platforms outside Cloudflare
+- **[Deployment Guide](docs/self-hosting-guide.md)** -- Installing, updating, backing up and troubleshooting the server
 - **[Upgrading Acumatica](docs/upgrading-acumatica.md)** -- Steps to take when changing or upgrading the connected Acumatica version
 
 ## Skills
@@ -435,26 +329,22 @@ To use it, point Claude at the skill directory, or copy it into your own `.claud
 ## Security
 
 - **No stored credentials.** The MCP server does not store Acumatica passwords. It uses OAuth 2.0 authorization code flow -- users authenticate directly with Acumatica.
-- **Per-user tokens.** Each user's Acumatica access token is stored in the platform key-value store (Cloudflare KV on the default deployment), scoped to their username. Tokens are automatically refreshed when expired. If a refresh token expires, the connection re-authenticates automatically instead of requiring a manual reconnect.
+- **Per-user tokens.** Each user's Acumatica access token is stored in the server's database, scoped to their username. Refresh tokens are encrypted; access tokens, which last about an hour, are not, so keep the data folder and backups private. Tokens are automatically refreshed when expired. If a refresh token expires, the connection re-authenticates automatically instead of requiring a manual reconnect.
 - **Access gate.** Only users who can read a designated canary Generic Inquiry can connect. The server checks GI-readability over OData during login (not role membership); users without access see an access denied page. Restrict the GI however you like — a marker `MCP Access` role is the recommended way. The GI name is configurable via `ACUMATICA_CANARY_GI`.
 - **Consent interstitial.** After passing the access check, users must acknowledge that their data will be processed by an external AI model before the MCP session activates.
 - **Sensitive field redaction.** Tool responses are automatically scanned for sensitive field names (SSN, bank accounts, salary, credit card, etc.) and matched values are replaced with `[REDACTED]`. Patterns are configurable via `REDACT_PATTERNS` and `REDACT_SKIP` environment variables.
 - **Role-based access.** The user's Acumatica role determines which records they can read. If a user doesn't have access to a record in Acumatica, they won't be able to access it through the MCP server either.
-- **Read-only.** All current tools are read-only lookups. No data is created, modified, or deleted.
+- **Read-only by default.** The one write tool (Customer create/update) is disabled and hidden until an administrator enables it.
 - **Rate limiting.** 3 concurrent requests, 40 requests per minute, and a 1000-record cap per query by default -- all configurable from the admin console at `/docs/admin/settings` without redeploying. Limits are per user and count HTTP calls to Acumatica (not tool invocations). Rejections return a structured envelope with an exact `retryAfterSeconds` and are logged as `rate_limit_hit` events so you can tell whether the caps are too tight.
 - **Pagination refusal.** The list/query tools (`acumatica_list_entities`, `acumatica_run_inquiry`, `acumatica_list_generic_inquiries`) do not support pagination. When a response hits `ACUMATICA_MAX_RECORDS`, the tool returns a structured envelope (`truncated: true`, `paginationSupported: false`, `actionRequired: "..."`) instructing the AI to stop and ask the user for a narrower filter rather than retrieving more records.
 - **Host/tenant guard (optional).** For deployments next to an Acumatica sandbox copy of the live site, `ACUMATICA_PRODUCTION_HOST` and related settings make a sandbox deployment refuse the live host outright, and allow the live tenant's name only on listed sandbox hosts. Every outbound Acumatica request is checked. See [Host/tenant guard for sandbox copies](#hosttenant-guard-for-sandbox-copies-optional).
-- **Audit logging.** All tool invocations, auth events (login success/denied, consent accepted), and field redaction events are logged as structured JSON. View with `npx wrangler tail`.
-
-## Platform Portability
-
-While the default deployment targets Cloudflare Workers, the tool handlers and core libraries are platform-agnostic. A storage abstraction (`IKeyValueStore` interface + `AppEnv` type) decouples tool logic from Cloudflare-specific APIs, enabling self-hosted deployments on Node.js with Redis, SQLite, or other storage backends. See the [Self-Hosting Guide](docs/self-hosting-guide.md) for details.
+- **Audit logging.** All tool invocations, auth events (login success/denied, consent accepted), and field redaction events are logged as structured JSON. Search them at `/docs/admin/logs`, or read the files in `data/logs/`.
 
 ## Tech Stack
 
-- **Runtime:** [Cloudflare Workers](https://workers.cloudflare.com) + [Durable Objects](https://developers.cloudflare.com/durable-objects/)
-- **MCP:** [`agents` SDK](https://www.npmjs.com/package/agents) (McpAgent), [`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk)
-- **Auth:** [`@cloudflare/workers-oauth-provider`](https://www.npmjs.com/package/@cloudflare/workers-oauth-provider)
+- **Runtime:** [Node.js](https://nodejs.org) 24 in Docker, with SQLite (`node:sqlite`) and [Caddy](https://caddyserver.com) for HTTPS
+- **MCP:** [`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk)
+- **Auth:** [`@cloudflare/workers-oauth-provider`](https://www.npmjs.com/package/@cloudflare/workers-oauth-provider), bundled to run on Node
 - **HTTP routing:** [Hono](https://hono.dev)
 - **Language:** TypeScript
 - **Validation:** [Zod](https://zod.dev)
@@ -462,9 +352,11 @@ While the default deployment targets Cloudflare Workers, the tool handlers and c
 ## Development
 
 ```bash
-npx wrangler dev       # Start local dev server
-npx tsc --noEmit       # Type check
-npx wrangler tail      # Stream live logs from deployed worker
+npm ci
+npm run dev            # build and run locally; needs .env (see the Deployment Guide)
+npm run typecheck
+npm test               # unit tests
+npm run test:e2e       # builds the server and runs it against a fake Acumatica
 ```
 
 ## License

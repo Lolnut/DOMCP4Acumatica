@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -24,18 +25,18 @@
  *                                               per-chunk heading path + Form
  *                                               IDs. Deliberately NO body
  *                                               text/snippets: the catalog is
- *                                               memoized per isolate in the
- *                                               worker, and Acumatica's
+ *                                               kept in server memory, and
+ *                                               Acumatica's
  *                                               headings are descriptive
  *                                               enough to search on. Body
  *                                               text is fetched on demand.
  *         ./.index/docs-chunks/{slug}-{n}.json — the chunk text, split into
  *                                               parts of bounded size so the
- *                                               worker never loads the whole
+ *                                               server never loads the whole
  *                                               corpus into memory.
  *
- * The catalog is what the worker memoizes per isolate; chunk parts are
- * fetched from R2 on demand. Upload everything with `npm run upload-index`.
+ * The server keeps the catalog in memory and reads chunk parts on demand. Copy
+ * the output to the server's data/index folder (docs/self-hosting-guide.md).
  *
  * Two input layouts, detected from the median file size (override with
  * --layout): "guide" — a few dozen monolithic guides (the PDF-converted
@@ -48,7 +49,7 @@
  *        default folder ./.docs-source, release label inferred from the
  *        folder's basename (e.g. ~/ClaudeCode/acumatica-docs/2025R2 → "2025R2"),
  *        output ./.index. Use --out .index/<release> to build a second
- *        release (for another worker) without overwriting the first.
+ *        release (for another server) without overwriting the first.
  */
 
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, rmSync } from "node:fs";
@@ -383,9 +384,7 @@ function main() {
       `${guides.length} guides, ${totalChunks} chunks, release ${release}.`
   );
   console.log(
-    outDir === "./.index"
-      ? "Upload with `npm run upload-index`."
-      : `Upload with \`node scripts/upload-indexes.mjs --dir ${outDir} --bucket <bucket>\`.`
+    `Copy ${outDir}/ to the server's data/index folder and restart it (docs/self-hosting-guide.md).`
   );
 }
 

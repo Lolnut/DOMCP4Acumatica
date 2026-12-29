@@ -1,5 +1,7 @@
 # Plan: GI-Driven Dynamic Tool Discovery
 
+> Historical upstream design document. It describes the original Cloudflare deployment.
+
 Status: **Phases 1–2 shipped in 0.37.0** (fail-closed gate + lazy registry + curated enrichment); Phases 3–4 (usage-driven per-GI tool promotion, admin-console governance) deferred. Source spec: `mcp-gi-discovery-spec.md` (operator-supplied).
 This plan reconciles that spec against the actual codebase and records the decisions taken.
 

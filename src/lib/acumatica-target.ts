@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -76,7 +77,7 @@ export const GUARD_VARS = [
 
 /**
  * Copy the guard's variables out of a larger env object. Use this wherever an
- * env is rebuilt field by field (the DO's AppEnv), so no guard variable can be
+ * env is rebuilt field by field, so no guard variable can be
  * dropped on the way — a dropped ACUMATICA_PRODUCTION_HOST would turn it off.
  */
 export function pickAcumaticaTargetEnv(env: AcumaticaTargetEnv): AcumaticaTargetEnv {

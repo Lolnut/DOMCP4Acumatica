@@ -142,7 +142,7 @@ Clear cached metadata (entity schemas, GI lists, GI field schemas). Use when Acu
 |-----------|------|----------|-------------|
 | `target` | string | No | What to clear. Accepted values: omitted → clear everything; `schemas` → all entity schemas (bulk); `gi` → GI list + OData `$metadata` + GI tool registry + all per-GI inferred field schemas (bulk); `schema:<EntityName>` → one entity schema (e.g. `schema:Customer`); `gi_schema:<InquiryName>` → one GI's inferred field schema. Other strings are rejected. Note `schemas` (plural, bulk) vs `schema:Foo` (singular, specific). |
 
-**Caching details:** Entity schemas are cached for 24 hours. GI lists, GI metadata, and GI field schemas are cached for 1 hour. Cache is stored in KV with `cache:` key prefix.
+**Caching details:** Entity schemas are cached for 24 hours. GI lists, GI metadata, and GI field schemas are cached for 1 hour. The cache is stored in the database with `cache:` key prefix.
 
 **Returns:** `{ cleared: [...] }` listing the cache keys that were removed.
 
@@ -155,7 +155,7 @@ Write tools mutate Acumatica data. They are **disabled by default** and must be 
 1. Call the tool **without** `confirm` (or with any value other than `'true'`) to get a dry-run preview. The preview shows exactly what would be written in Acumatica's `{value: X}` wire format -- no data is changed.
 2. Call again with `confirm: 'true'` to commit the change.
 
-Every mutation attempt (dry-run and committed) is logged to the R2 audit trail with the redacted payload, entity, record key, and `dryRun` flag. The log appears in the admin console under `/docs/admin`.
+Every mutation attempt (dry-run and committed) is written to the audit log with the redacted payload, entity, record key, and `dryRun` flag. The log appears in the admin console under `/docs/admin`.
 
 ### `acumatica_create_or_update_customer`
 

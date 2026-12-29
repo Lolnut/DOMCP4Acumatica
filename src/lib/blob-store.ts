@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -8,8 +9,7 @@
  * schema-knowledge tools without touching the tool handlers.
  *
  * Read-only on purpose: indexes are produced offline by the ingestion scripts
- * in `scripts/` and uploaded out-of-band (CF: `wrangler r2 object put`). The
- * worker only ever reads them.
+ * in `scripts/` and copied to the server. The server only ever reads them.
  */
 export interface IBlobStore {
   /** Return the blob body as text, or null if the key does not exist. */

@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import type { IKeyValueStore } from "./kv-store";
@@ -13,11 +14,11 @@ import {
 } from "./rate-limiter.ts";
 
 /**
- * KV-backed runtime config with env var fallback.
- * Keys are stored with a `config:` prefix in KV to avoid collisions.
+ * Stored runtime settings with env var fallback.
+ * Keys are stored with a `config:` prefix to avoid collisions.
  */
 
-/** Read a config value — KV override takes precedence over env var. */
+/** Read a config value — stored setting takes precedence over env var. */
 export async function getConfig(
   kv: IKeyValueStore,
   key: string,
@@ -27,7 +28,7 @@ export async function getConfig(
     const kvValue = await kv.get(`config:${key}`);
     if (kvValue !== null) return kvValue;
   } catch (err) {
-    // Don't let a KV read failure break the tool, but don't silently hide
+    // Don't let a read failure break the tool, but don't silently hide
     // it either: an admin who just set a runtime override would otherwise
     // see the old env value with no signal as to why.
     console.error(JSON.stringify({
@@ -41,7 +42,7 @@ export async function getConfig(
   return envFallback;
 }
 
-/** Write a config override to KV. */
+/** Write a config override. */
 export async function setConfig(
   kv: IKeyValueStore,
   key: string,
@@ -50,7 +51,7 @@ export async function setConfig(
   await kv.put(`config:${key}`, value);
 }
 
-/** Delete a config override from KV (reverts to env var default). */
+/** Delete a config override (reverts to env var default). */
 export async function deleteConfig(
   kv: IKeyValueStore,
   key: string
@@ -64,7 +65,7 @@ export interface ConfigKeyDef {
   label: string;
   description: string;
   /**
-   * The built-in default that applies when neither KV nor the env var is set.
+   * The built-in default that applies when neither a stored setting nor the env var is set.
    * Rendered as the input's placeholder so the admin console shows what is
    * actually in effect instead of an empty box. Display only — the value the
    * code falls back to lives at the point of use.
@@ -97,7 +98,7 @@ function validateNonNegativeInt(max: number) {
   };
 }
 
-/** All configurable settings with their KV keys and env var names. */
+/** All configurable settings with their storage keys and env var names. */
 export const CONFIG_KEYS: readonly ConfigKeyDef[] = [
   { key: "redact_patterns", envVar: "REDACT_PATTERNS", label: "Redact Patterns", description: "Comma-separated additional field name patterns to redact" },
   { key: "redact_skip", envVar: "REDACT_SKIP", label: "Redact Skip", description: "Comma-separated field name patterns to whitelist from redaction" },
@@ -114,7 +115,7 @@ export const CONFIG_KEYS: readonly ConfigKeyDef[] = [
     envVar: "ACUMATICA_MAX_CONCURRENT",
     label: "Max Concurrent Requests Per User",
     description:
-      "Simultaneous in-flight Acumatica calls allowed per user (default: 3). Counted per Worker isolate, so a user with sessions on several isolates can exceed this in aggregate. Raising it increases parallel load on the Acumatica instance.",
+      "Simultaneous in-flight Acumatica calls allowed per user (default: 3). Raising it increases parallel load on the Acumatica instance.",
     defaultValue: "3",
     validate: validatePositiveInt(20),
   },
@@ -123,7 +124,7 @@ export const CONFIG_KEYS: readonly ConfigKeyDef[] = [
     envVar: "ACUMATICA_MAX_PER_MINUTE",
     label: "Max Requests Per Minute Per User",
     description:
-      "Acumatica calls allowed per user per calendar minute (default: 40). Counted in KV, so it survives reconnects. Note this counts HTTP calls to Acumatica, not tool invocations — one tool call can make several.",
+      "Acumatica calls allowed per user per calendar minute (default: 40). Note this counts HTTP calls to Acumatica, not tool invocations — one tool call can make several.",
     defaultValue: "40",
     validate: validatePositiveInt(1_000),
   },
@@ -140,7 +141,7 @@ export const CONFIG_KEYS: readonly ConfigKeyDef[] = [
     key: "writes_enabled",
     envVar: "ACUMATICA_WRITES_ENABLED",
     label: "Enable Write Tools",
-    description: "Set to 'true' to enable mutating tools (Customer create/update). Off by default. Changes take effect when the next DO instance starts.",
+    description: "Set to 'true' to enable mutating tools (Customer create/update). Off by default.",
     defaultValue: "false",
     validate: (value: string) => {
       const v = value.trim().toLowerCase();
@@ -199,11 +200,9 @@ export function parsePositiveIntConfig(value: string | undefined, fallback: numb
  * concurrency queue wait). Anything non-numeric or negative still falls back.
  */
 /**
- * Resolve the per-user rate limits for a session: KV override → env var →
- * built-in default, per setting. Called once when the MCP session starts (the
- * DO's `init()`); the result is stashed on `AppEnv.rateLimits` so the
- * per-request path needs no KV read. Consequence — same as every other runtime
- * setting — a change applies to the next DO instance, not to live sessions.
+ * Resolve the per-user rate limits: stored setting → env var → built-in
+ * default, per setting. Called once per MCP request; the result is put on
+ * `AppEnv.rateLimits` for the Acumatica calls that request makes.
  *
  * Lives here rather than in rate-limiter.ts so that module stays free of
  * runtime imports and therefore unit-testable under `node --test`.

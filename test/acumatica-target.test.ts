@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 // Guards the Acumatica host/tenant guard (src/lib/acumatica-target.ts).
@@ -8,6 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
 import {
   AcumaticaTargetError,
   acumaticaFetch,
@@ -518,51 +520,13 @@ test("pickAcumaticaTargetEnv copies every guard variable", () => {
 
 // ── The deploy config ────────────────────────────────────────────
 
-/** Strip // and /* *\/ comments (outside strings) and trailing commas from JSONC. */
-function parseJsonc(text: string): unknown {
-  let out = "";
-  let inString = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inString) {
-      out += ch;
-      if (ch === "\\") out += text[++i] ?? "";
-      else if (ch === '"') inString = false;
-    } else if (ch === '"') {
-      inString = true;
-      out += ch;
-    } else if (ch === "/" && text[i + 1] === "/") {
-      while (i < text.length && text[i] !== "\n") i++;
-      out += "\n";
-    } else if (ch === "/" && text[i + 1] === "*") {
-      i = text.indexOf("*/", i + 2) + 1;
-      if (i === 0) throw new Error("unterminated block comment");
-    } else {
-      out += ch;
-    }
-  }
-  return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1"));
-}
-
-// Reads the working-tree wrangler.jsonc: the tracked template in a clone or
-// CI, and an operator's real (skip-worktree) deploy config in their checkout,
-// so running the tests there also checks the next production deploy.
-test("wrangler.jsonc vars pass the guard", () => {
-  const config = parseJsonc(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8")) as {
-    vars?: Record<string, string>;
-  };
-  assert.ok(config.vars?.ACUMATICA_URL, "wrangler.jsonc has vars.ACUMATICA_URL");
-  // Secrets are not in the file; give the client id the tenant it needs.
-  const vars = { ACUMATICA_CLIENT_ID: `client@${config.vars.ACUMATICA_TENANT}`, ...config.vars };
-  assert.doesNotThrow(() => checkAcumaticaTarget(vars));
-
-  // The same config with the guard turned on for production (its own host as
-  // the production host) passes too: turning it on needs no other change.
-  const liveHost = new URL(config.vars.ACUMATICA_URL).hostname;
+test(".env.example passes the guard, with and without the guard turned on", () => {
+  const env = parseEnv(readFileSync(new URL("../.env.example", import.meta.url), "utf8")) as Record<string, string>;
+  assert.equal(checkAcumaticaTarget(pickAcumaticaTargetEnv(env as never)).guarded, false);
   const guarded = checkAcumaticaTarget({
-    ...vars,
-    ACUMATICA_ENVIRONMENT: vars.ACUMATICA_ENVIRONMENT ?? "production",
-    ACUMATICA_PRODUCTION_HOST: vars.ACUMATICA_PRODUCTION_HOST ?? liveHost,
+    ...pickAcumaticaTargetEnv(env as never),
+    ACUMATICA_ENVIRONMENT: "production",
+    ACUMATICA_PRODUCTION_HOST: new URL(env.ACUMATICA_URL).hostname,
   });
   assert.equal(guarded.guarded, true);
 });

@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 //
 // MCP tool annotations (readOnlyHint etc.) for every registered tool.
@@ -20,7 +21,7 @@ import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
  * for non-writer tools that still mutate something.
  */
 export const NON_WRITER_MUTATING_TOOLS: readonly string[] = [
-  // Clears the worker's own metadata cache (KV). Does not touch Acumatica,
+  // Clears the server's own metadata cache. Does not touch Acumatica,
   // but it is not side-effect free, so it is not labelled read-only.
   "acumatica_clear_cache",
 ];
@@ -50,7 +51,7 @@ export function titleFromName(name: string): string {
  *   rebuilds on demand.
  * - Everything else: readOnlyHint true.
  * openWorldHint is false throughout: every tool talks only to the configured
- * Acumatica tenant or the worker's own storage.
+ * Acumatica tenant or the server's own storage.
  */
 export function annotationsFor(name: string, writerNames: ReadonlySet<string>): ToolAnnotations {
   const title = titleFromName(name);

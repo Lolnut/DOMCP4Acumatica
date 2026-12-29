@@ -27,7 +27,7 @@ https://github.com/hallboys/MCP4Acumatica/security/advisories/new
 
 In scope:
 
-- The Cloudflare Worker code in this repository
+- The server code and container setup in this repository
 - The OAuth flow against Acumatica
 - The host/tenant guard (`ACUMATICA_PRODUCTION_HOST` and related settings),
   which is meant to stop a sandbox deployment from reaching the live
@@ -35,13 +35,12 @@ In scope:
   host other than its checked `ACUMATICA_URL` host is in scope
 - The admin console
 - Token storage, redaction, rate-limiting, and role-gate logic
-- The `setup.sh` and `install.sh` install paths
+- The outbound request guard for client metadata URLs
 
 Out of scope (report upstream):
 
 - Vulnerabilities in Acumatica itself (report to Acumatica, Inc.)
-- Vulnerabilities in Cloudflare Workers, KV, R2, or Durable Objects
-  (report to Cloudflare)
+- Vulnerabilities in Docker, Caddy, Node.js or the hosting provider
 - Vulnerabilities in MCP clients (Claude, ChatGPT, etc.)
 - Issues that require a compromised Acumatica admin account or an attacker
   with `MCP Access` role privileges already granted

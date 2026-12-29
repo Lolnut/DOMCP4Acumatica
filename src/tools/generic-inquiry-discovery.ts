@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import type { AppEnv } from "../types/acumatica";
@@ -314,7 +315,7 @@ export async function handleDescribeInquiry(
 
   const cacheKey = `gi_schema:${args.inquiryName}`;
 
-  // Check KV cache first (cache holds the raw inference; curated overlay is
+  // Check the cache first (cache holds the raw inference; curated overlay is
   // applied at response time so registry edits take effect without a recache).
   // A parameterized GI's sample is never cached: it ran at the GI's defaults,
   // which can depend on the user or the date (@me, @Today).

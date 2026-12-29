@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import type { AppEnv } from "../types/acumatica";
@@ -19,12 +20,12 @@ import { KeywordSchemaSearch, type ISchemaSearch, type SchemaIndex } from "../li
  */
 
 const BUILD_HINT =
-  "Schema index not available. Build and upload it with `npm run build-index` " +
-  "(generates .index/schema-index.json from your instance's swagger.json and " +
-  "uploads it to the INDEX_STORE R2 bucket), then reconnect.";
+  "Schema index not available. Build it with `npm run build-schema-index` " +
+  "(generates .index/schema-index.json from your instance's swagger.json), " +
+  "copy it to the server's data/index folder, then restart the server.";
 
 // Memoize the search wrapper per parsed index object so we don't rebuild the
-// name Map on every call (loadIndex already memoizes the parse per isolate).
+// name Map on every call (loadIndex already memoizes the parse).
 let cachedFor: SchemaIndex | null = null;
 let cachedSearch: ISchemaSearch | null = null;
 

@@ -1,0 +1,9 @@
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!scripts
+!docs
+!src
+!README.md
+!CHANGELOG.md

@@ -1,10 +1,11 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
  * Pure field-transformation utilities for Acumatica's {value: X} wire format.
  * No imports — kept in a separate module so unit tests can import it without
- * pulling in Cloudflare-specific dependencies.
+ * pulling in the server's dependencies.
  */
 
 /**

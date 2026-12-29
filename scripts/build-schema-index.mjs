@@ -1,4 +1,5 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -13,11 +14,12 @@
  * Output: ./.index/schema-index.json
  *
  * The index is derived purely from swagger.json; run it whenever the endpoint
- * version or your customizations change. Upload with `npm run upload-index`.
+ * version or your customizations change. Then copy it to
+ * the server's data/index folder (docs/self-hosting-guide.md).
  *
  * Usage: node scripts/build-schema-index.mjs [path/to/swagger.json] [--out <dir>]
  *        output dir defaults to ./.index; use --out .index/<release> for a
- *        second instance's worker (see scripts/upload-indexes.mjs).
+ *        second instance's server.
  */
 
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";

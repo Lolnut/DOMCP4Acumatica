@@ -1,11 +1,12 @@
 // Copyright 2026 Hall Boys, Inc.
+// Modified for the DOMCP4Acumatica fork.
 // SPDX-License-Identifier: Apache-2.0
 
 import { Hono } from "hono";
 import type { Env } from "../types/acumatica";
 import { docsApp } from "../docs/docs-handler";
 import { logAuthEvent } from "../lib/logger";
-import { encryptString, parseCookies } from "../lib/crypto";
+import { decryptString, encryptString, parseCookies } from "../lib/crypto";
 import { interpretTokenError } from "../lib/preflight";
 import {
   acumaticaFetch,
@@ -14,7 +15,6 @@ import {
   checkAcumaticaTarget,
   type AcumaticaTargetEnv,
 } from "../lib/acumatica-target";
-import installScript from "../../install.sh";
 
 // OAuth state cookie — binds the `state` parameter to the browser that
 // started the flow, preventing login-CSRF / session-fixation on /callback.
@@ -22,11 +22,6 @@ import installScript from "../../install.sh";
 // top-level navigation; Strict would block the cookie.
 const OAUTH_STATE_COOKIE = "acu_oauth_state";
 const OAUTH_STATE_TTL_SECONDS = 600;
-
-// KV TTL for per-user Acumatica tokens. Long enough that normal users
-// don't have to re-auth mid-day, short enough to bound the blast radius
-// of a stolen refresh token.
-const USER_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 
 type AuthEnv = Env & {
   COOKIE_ENCRYPTION_KEY: string;
@@ -52,7 +47,7 @@ interface OAuthReqInfo {
   [key: string]: unknown;
 }
 
-/** Data stored in KV while waiting for consent acknowledgment */
+/** Data stored while waiting for consent acknowledgment */
 interface PendingConsent {
   oauthReqInfo: OAuthReqInfo;
   acumaticaUsername: string;
@@ -212,7 +207,7 @@ app.get("/callback", async (c) => {
     logAuthEvent("callback_state_mismatch", "unknown", {
       hasCookie: Boolean(cookieState),
     });
-    // Burn the KV state record so a subsequent replay with the same
+    // Burn the state record so a subsequent replay with the same
     // `state` query parameter cannot succeed even if the attacker later
     // manages to plant the matching cookie. State records are
     // single-use by design; mismatch is abandonment.
@@ -321,7 +316,7 @@ app.get("/callback", async (c) => {
       };
       // Don't echo `sub`, `name`, or `email` to logs — these are IdP
       // identity attributes that don't need long-term retention and end
-      // up in Logpush / R2. The chosen username already appears in the
+      // up in the audit log. The chosen username already appears in the
       // downstream `auth_event` log for the successful login.
       acumaticaUsername = oidcInfo.preferred_username || oidcInfo.sub || "unknown";
       acumaticaDisplayName = oidcInfo.name || acumaticaUsername;
@@ -357,6 +352,9 @@ app.get("/callback", async (c) => {
     // lookups could collide and cause users to share a token key.
     acumaticaUsername = `user_${state}`;
   }
+  // Neither lookup named the user (both can fail without throwing). Never share
+  // one token record between unidentified users: each would act as the other.
+  if (acumaticaUsername === "unknown") acumaticaUsername = `user_${state}`;
 
   // ── Access gate: verify the user may use MCP ────────────────
   // We never query role membership — SaaS blocks the User/Role tables over
@@ -389,7 +387,7 @@ app.get("/callback", async (c) => {
     return c.html(renderAccessCheckErrorPage(accessResult.reason), 503);
   }
 
-  // ── Store pending consent in KV and redirect ────────────────
+  // ── Store pending consent and redirect ────────────────
   const consentId = crypto.randomUUID();
   const pendingConsent: PendingConsent = {
     oauthReqInfo,
@@ -400,7 +398,8 @@ app.get("/callback", async (c) => {
 
   await c.env.TOKEN_STORE.put(
     `consent:${consentId}`,
-    JSON.stringify(pendingConsent),
+    // Encrypted: this record holds a live refresh token.
+    await encryptString(JSON.stringify(pendingConsent), c.env.COOKIE_ENCRYPTION_KEY),
     { expirationTtl: 300 } // 5 minutes
   );
 
@@ -422,7 +421,7 @@ app.get("/consent", async (c) => {
     return c.text("Consent request expired. Please try connecting again.", 400);
   }
 
-  const pending: PendingConsent = JSON.parse(stored);
+  const pending: PendingConsent = JSON.parse(await decryptString(stored, c.env.COOKIE_ENCRYPTION_KEY));
   return c.html(renderConsentPage(consentId, pending.acumaticaDisplayName));
 });
 
@@ -439,15 +438,14 @@ app.post("/consent", async (c) => {
     return c.text("Consent request expired. Please try connecting again.", 400);
   }
 
-  const pending: PendingConsent = JSON.parse(stored);
+  const pending: PendingConsent = JSON.parse(await decryptString(stored, c.env.COOKIE_ENCRYPTION_KEY));
   await c.env.TOKEN_STORE.delete(`consent:${consentId}`);
 
-  // Store the per-user token in KV. The refresh_token is encrypted at
+  // Store the per-user token. The refresh_token is encrypted at
   // rest with COOKIE_ENCRYPTION_KEY (AES-256-GCM) — access_token lives
   // in plaintext because it's short-lived and worthless after expiry.
   // The record also carries a TTL so a leaked refresh token can't be
   // used forever after the user stops logging in.
-  const userTokenKey = `user_token:${pending.acumaticaUsername}`;
   const encryptedRefresh = await encryptString(
     pending.acumaticaTokens.refresh_token,
     c.env.COOKIE_ENCRYPTION_KEY
@@ -457,22 +455,7 @@ app.post("/consent", async (c) => {
     refresh_token: encryptedRefresh,
     expires_at: Date.now() + pending.acumaticaTokens.expires_in * 1000,
   };
-  await c.env.TOKEN_STORE.put(userTokenKey, JSON.stringify(storedToken), {
-    expirationTtl: USER_TOKEN_TTL_SECONDS,
-  });
-
-  // Seed the per-user TokenManager DO directly so its authoritative copy is
-  // fresh immediately — otherwise the DO might read a stale (expired) KV
-  // record in the eventual-consistency window right after re-auth and try to
-  // refresh a dead token. (The DO also adopts from KV on cold read, but
-  // seeding removes the race entirely.)
-  try {
-    const tmId = c.env.TOKEN_MANAGER.idFromName(pending.acumaticaUsername);
-    await c.env.TOKEN_MANAGER.get(tmId).setToken(storedToken);
-  } catch (e) {
-    // Non-fatal: the DO will adopt the token from KV on its first read.
-    console.warn("TokenManager seed failed (will adopt from KV):", e instanceof Error ? e.message : e);
-  }
+  await c.env.TOKEN_MANAGER.setToken(pending.acumaticaUsername, storedToken);
 
   logAuthEvent("consent_accepted", pending.acumaticaUsername);
 
@@ -495,7 +478,7 @@ app.post("/consent", async (c) => {
 
 // OpenID Connect discovery — some MCP clients (e.g. ChatGPT) also check this
 // endpoint. 302 to the OAuth authorization server metadata so CIMD support
-// is advertised consistently without re-entering the worker over HTTP
+// is advertised consistently without re-entering the server over HTTP
 // (the previous implementation did a same-origin fetch back to
 // /.well-known/oauth-authorization-server, which burned an extra round trip
 // and a subrequest on every discovery probe).
@@ -522,17 +505,6 @@ app.options("/health", (c) => {
       "Access-Control-Max-Age": "86400",
     },
   });
-});
-
-// One-line installer served at /install.sh. Meant to be piped into bash:
-//   curl -fsSL https://<this-worker>/install.sh | bash
-// The script clones the repo, installs deps, and runs setup.sh. Keeping
-// the script at the same origin as the worker means users don't need to
-// trust a separate hosting domain.
-app.get("/install.sh", (c) => {
-  c.header("Content-Type", "text/x-shellscript; charset=utf-8");
-  c.header("Cache-Control", "public, max-age=300");
-  return c.body(installScript);
 });
 
 // Documentation site

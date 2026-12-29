@@ -3,8 +3,8 @@
     "target": "ES2022",
     "module": "ES2022",
     "moduleResolution": "bundler",
-    "lib": ["ES2022"],
-    "types": ["@cloudflare/workers-types"],
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node"],
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
@@ -16,7 +16,7 @@
     // specifier. `node --test` runs TypeScript in strip-only mode and cannot
     // resolve the extensionless specifiers used across src/, so without this
     // only dependency-free leaf modules were unit-testable. Safe with noEmit
-    // (tsc never rewrites the specifier); wrangler/esbuild resolves `.ts` too.
+    // (tsc never rewrites the specifier); esbuild resolves `.ts` too.
     "allowImportingTsExtensions": true,
     "jsx": "react-jsx"
   },
