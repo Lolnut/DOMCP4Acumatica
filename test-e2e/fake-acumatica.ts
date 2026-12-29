@@ -50,8 +50,10 @@ export async function startFakeAcumatica() {
       }
       if (form.get("grant_type") === "refresh_token") {
         state.refreshCount++;
+        // The old token is used up at once, even if the caller never sees the reply.
+        const valid = liveRefreshTokens.delete(form.get("refresh_token")!);
         await new Promise((r) => setTimeout(r, state.refreshDelayMs));
-        if (!liveRefreshTokens.delete(form.get("refresh_token")!)) return send(400, { error: "invalid_grant" });
+        if (!valid) return send(400, { error: "invalid_grant" });
         return send(200, issue(3600));
       }
       return send(400, { error: "unsupported_grant_type" });
