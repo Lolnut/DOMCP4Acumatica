@@ -77,6 +77,10 @@ export async function startFakeAcumatica() {
     if (url.pathname === "/t/Test/api/odata/gi/Payroll") {
       return user === "alice" ? send(200, { value: [{ Person: "Jane Doe", Pay: 98765.43 }] }) : send(403);
     }
+    if (url.pathname === "/entity/Default/25.200.001/PurchaseOrder") return send(200, []);
+    if (url.pathname === "/entity/Default/25.200.001/StockItem") {
+      return send(500, { exceptionMessage: "The given query cannot be optimized" });
+    }
     if (url.pathname.startsWith("/entity/Default/25.200.001/Customer")) {
       if (req.method === "PUT") state.puts.push(JSON.parse(body));
       return send(200, {

@@ -28,6 +28,9 @@ which cannot be predicted from the design and is the step everything else depend
 > The customization is built on Acumatica **2025 R2** (`product-version 25.201`). The
 > `AIDescription` fields are a stopgap until native support lands in **26R1+**.
 
+> Only `MCPAccess.xml` is needed unless you turn on the Generic Inquiry tools
+> (`ACUMATICA_GI_TOOLS='true'`), which are off by default.
+
 ## 1. Customization project — what it adds
 
 | DAC | Field | Type | Form label (SM208000) |

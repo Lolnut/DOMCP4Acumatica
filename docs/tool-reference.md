@@ -10,7 +10,9 @@ Complete specification for all 51 tools available in the MCP4Acumatica (v0.57.0)
 > federated connectors **require** `readOnlyHint` and withhold unannotated tools.
 >
 > **Visible tool count.** 51 tools are registered, but the write tool is **hidden from
-> `tools/list`** while write tools are disabled (the default), so clients see **50**.
+> `tools/list`** while write tools are disabled (the default). The three Generic
+> Inquiry tools are hidden too unless `ACUMATICA_GI_TOOLS` is `"true"`. With both off, clients see
+> **47**, or **42** without the schema and documentation indexes.
 
 > The `**Endpoint:**` paths below show the default deployment values — the `Default` endpoint
 > name and contract version `25.200.001`. The base `/entity/{name}/{version}` is governed by
@@ -75,6 +77,8 @@ List or search any Acumatica entity in the contract-based Default endpoint with 
 ---
 
 ### `acumatica_run_inquiry`
+
+> **Off by default**, like `acumatica_list_generic_inquiries` and `acumatica_describe_inquiry`. Set `ACUMATICA_GI_TOOLS` to `"true"` to turn all three on. See [Generic Inquiries](generic-inquiries.md).
 
 Execute any configured Generic Inquiry (GI) in Acumatica. Use this for custom reports and cross-entity queries configured by your Acumatica administrator. Use `acumatica_list_generic_inquiries` to discover GI names and `acumatica_describe_inquiry` to get field schema before calling this tool.
 

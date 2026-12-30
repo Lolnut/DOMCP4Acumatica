@@ -296,10 +296,11 @@ Every rejection is also logged as its own `rate_limit_hit` event (username, tool
 |-------|-------|
 | Requests to the login endpoints, per address | 300 per minute |
 | Client registrations, per address | 60 per hour |
-| Request body | 16 KB, or 4 MB on `/mcp` |
+| Request body | 16 KB, or 4 MB on `/mcp`, where it is read only after the token check |
+| Client metadata fetch | 5 s for DNS, 10 s in total, 6 KB |
 | Form fields | 50 |
 
-An IPv6 /64 network counts as one address. Login attempts that fail the state check go to the server output only, not to the audit log.
+Paths that start with `//` or contain `%` get a 404, so no encoded path can skip a limit. An IPv6 /64 network counts as one address. Login attempts that fail the state check go to the server output only, not to the audit log.
 
 ### Pagination Refusal Semantics
 
@@ -383,7 +384,7 @@ All 51 tools are registered in the `init()` method of `AcumaticaMcpServer`. Each
 3. **Zod schema** -- Parameter validation (MUST use simple types only)
 4. **Handler** -- Async function that calls the Acumatica API
 
-Registration goes through a thin wrapper (`this.tool(...)`) that records each `RegisteredTool` by name. At the end of `init()`, `applyToolPolicy()` applies MCP annotations from one central policy (`src/tools/tool-annotations.ts`) — `readOnlyHint: true` by default, `readOnlyHint: false` for the write tools and `acumatica_clear_cache` — and, when write tools are disabled, calls `disable()` on the write tools so they drop out of `tools/list`. Microsoft 365 Copilot federated connectors require `readOnlyHint` before enabling a tool; Claude treats annotations as hints. Hiding is visibility only: `runWriter` still enforces the kill switch on every call. **Register new tools with `this.tool(...)`, not `this.server.tool(...)`** — a direct registration skips the annotation policy.
+Registration goes through a thin wrapper (`this.tool(...)`) that records each `RegisteredTool` by name. At the end of `init()`, `applyToolPolicy()` applies MCP annotations from one central policy (`src/tools/tool-annotations.ts`) — `readOnlyHint: true` by default, `readOnlyHint: false` for the write tools and `acumatica_clear_cache` — and, when write tools are disabled, calls `disable()` on the write tools so they drop out of `tools/list`. It does the same to the three Generic Inquiry tools unless `ACUMATICA_GI_TOOLS` is `"true"`. Microsoft 365 Copilot federated connectors require `readOnlyHint` before enabling a tool; Claude treats annotations as hints. A disabled tool can't be called either, and `runWriter` also checks the kill switch on every call. **Register new tools with `this.tool(...)`, not `this.server.tool(...)`** — a direct registration skips the annotation policy.
 
 ### Tool Execution Flow
 

@@ -70,7 +70,11 @@ let building: Promise<void> | null = null;
 /** Username → when they may next attempt a build. */
 const retryAt = new Map<string, number>();
 
+/** Goes up at each cache clear, so a build that began earlier isn't stored. */
+let generation = 0;
+
 function forgetInProcess(): void {
+  generation++;
   latest = null;
   building = null;
   retryAt.clear();
@@ -86,6 +90,8 @@ export async function expireGiRegistry(env: AppEnv): Promise<boolean> {
   const stored = await getCached<GiRegistry>(env.store, REGISTRY_CACHE_KEY);
   if (!stored) return false;
   await setCached(env.store, REGISTRY_CACHE_KEY, { ...stored, stale: true }, REGISTRY_DURABLE_TTL);
+  // Again, for a call that loaded the stored copy just before it was marked.
+  forgetInProcess();
   return true;
 }
 
@@ -128,6 +134,7 @@ async function loadOrBuild(
   env: AppEnv,
   acumaticaUsername: string
 ): Promise<{ registry: GiRegistry | null; retrySeconds?: number }> {
+  const startedIn = generation;
   const cached = await getCached<GiRegistry>(env.store, REGISTRY_CACHE_KEY);
   if (cached && isFresh(cached)) return { registry: cached };
 
@@ -143,7 +150,7 @@ async function loadOrBuild(
     return { registry: cached ?? null, retrySeconds: notInstalled ? RETRY_NOT_INSTALLED_SECONDS : RETRY_SECONDS };
   }
 
-  await setCached(env.store, REGISTRY_CACHE_KEY, built, REGISTRY_DURABLE_TTL);
+  if (generation === startedIn) await setCached(env.store, REGISTRY_CACHE_KEY, built, REGISTRY_DURABLE_TTL);
   return { registry: built };
 }
 

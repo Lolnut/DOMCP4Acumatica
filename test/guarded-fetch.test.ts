@@ -3,10 +3,12 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import type { LookupAddress } from "node:dns";
+import { lookup } from "node:dns/promises";
+import { createSocket } from "node:dgram";
 import { createServer, request } from "node:http";
 import type { RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
-import { guardedFetch, isPublicAddress, readDocument, publicOnlyLookup } from "../src/platform/guarded-fetch.ts";
+import { dnsResolver, guardedFetch, isPublicAddress, readDocument, publicOnlyLookup } from "../src/platform/guarded-fetch.ts";
 
 test("private, local, reserved and IPv4-embedding addresses are not public", () => {
   for (const address of [
@@ -43,6 +45,43 @@ test("a name is refused if any of its addresses is not public", async () => {
   assert.equal(await run(resolvesTo("8.8.8.8"), false), "8.8.8.8");
   assert.deepEqual(await run(resolvesTo("8.8.8.8"), true), [{ address: "8.8.8.8", family: 4 }]);
 });
+
+/** A DNS server that answers A queries with 8.8.8.8 and AAAA with nothing, or never answers. */
+async function withDns(answers: boolean, use: (server: string) => Promise<void>): Promise<void> {
+  const socket = createSocket("udp4");
+  socket.on("message", (query, from) => {
+    if (!answers) return;
+    let end = 12;
+    while (query[end] !== 0) end += query[end] + 1;
+    const isA = query.readUInt16BE(end + 1) === 1;
+    const header = Buffer.from([query[0], query[1], 0x81, 0x80, 0, 1, 0, isA ? 1 : 0, 0, 0, 0, 0]);
+    const record = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 8, 8, 8, 8]);
+    socket.send(Buffer.concat([header, query.subarray(12, end + 5), isA ? record : Buffer.alloc(0)]), from.port, from.address);
+  });
+  await new Promise<void>((resolve) => socket.bind(0, "127.0.0.1", resolve));
+  try {
+    await use(`127.0.0.1:${socket.address().port}`);
+  } finally {
+    socket.close();
+  }
+}
+
+test("a name with only IPv4 addresses resolves", { timeout: 5000 }, () =>
+  withDns(true, async (server) => {
+    const found = await run(publicOnlyLookup(dnsResolver(2000, [server])), true);
+    assert.deepEqual(found, [{ address: "8.8.8.8", family: 4 }]);
+  }));
+
+test("names that never answer are given up on and don't delay other lookups", { timeout: 5000 }, () =>
+  withDns(false, async (server) => {
+    const lookupFn = publicOnlyLookup(dnsResolver(1000, [server]));
+    const started = Date.now();
+    const stalled = Promise.allSettled(Array.from({ length: 20 }, () => run(lookupFn, true)));
+    await lookup("localhost");
+    assert.ok(Date.now() - started < 900);
+    assert.ok((await stalled).every((result) => result.status === "rejected"));
+    assert.ok(Date.now() - started < 2500);
+  }));
 
 test("guardedFetch refuses unsafe URLs before connecting", async () => {
   for (const url of [

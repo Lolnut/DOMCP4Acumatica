@@ -18,7 +18,7 @@ import {
   handleListSchemaEntities,
 } from "./tools/schema-discovery";
 import { handleExplainGiXml } from "./tools/gi-explain";
-import { annotationsFor, writesEnabled } from "./tools/tool-annotations";
+import { annotationsFor, giToolsEnabled, GI_TOOL_NAMES, writesEnabled } from "./tools/tool-annotations";
 import { handleSearchDocs, handleGetDocSection } from "./tools/docs-tools";
 import { indexExists, INDEX_KEYS } from "./lib/index-store";
 import { AcumaticaApiError } from "./lib/acumatica-client";
@@ -172,9 +172,12 @@ export class AcumaticaMcpServer {
       }
     );
 
+    const broadSearchHint = giToolsEnabled(this.appEnv.ACUMATICA_GI_TOOLS)
+      ? "use a Generic Inquiry (acumatica_run_inquiry) for any broad search"
+      : "tell the user that a broad search is not available";
     this.tool(
       "acumatica_list_entities",
-      "List or search any Acumatica entity in the contract-based Default endpoint with filtering, sorting, and field selection. Use this to find records matching criteria (e.g., open invoices over $10,000, customers in a state, stock items below reorder point) or to look up an ID by name when calling an acumatica_get_* tool. IMPORTANT: Always pass filterExpression to scope queries — never retrieve all records from large entities (JournalTransaction, Invoice, Bill, Payment, etc.). Do NOT paginate by making multiple calls to fetch all data — if the response is truncated, ask the user to narrow their filter. Auth/role metadata entities (User, UserRole, Role) are intentionally blocked and will return an error. To discover available entity names, use the entityName from any acumatica_get_* tool, or call acumatica_describe_entity to verify a candidate name. NOTE: some complex document entities (PurchaseOrder, PhysicalInventoryCount, Shipment) cannot be server-side $filtered except by their key field — a broad/non-key filter (including substringof) either errors with a CannotOptimizeException or silently returns an empty set even when matching records exist. On these, filter by the key field for a single record (e.g. OrderNbr/ShipmentNbr eq '<value>' with topN=1), and use a Generic Inquiry (acumatica_run_inquiry) for any broad search.",
+      "List or search any Acumatica entity in the contract-based Default endpoint with filtering, sorting, and field selection. Use this to find records matching criteria (e.g., open invoices over $10,000, customers in a state, stock items below reorder point) or to look up an ID by name when calling an acumatica_get_* tool. IMPORTANT: Always pass filterExpression to scope queries — never retrieve all records from large entities (JournalTransaction, Invoice, Bill, Payment, etc.). Do NOT paginate by making multiple calls to fetch all data — if the response is truncated, ask the user to narrow their filter. Auth/role metadata entities (User, UserRole, Role) are intentionally blocked and will return an error. To discover available entity names, use the entityName from any acumatica_get_* tool, or call acumatica_describe_entity to verify a candidate name. NOTE: some complex document entities (PurchaseOrder, PhysicalInventoryCount, Shipment) cannot be server-side $filtered except by their key field — a broad/non-key filter (including substringof) either errors with a CannotOptimizeException or silently returns an empty set even when matching records exist. On these, filter by the key field for a single record (e.g. OrderNbr/ShipmentNbr eq '<value>' with topN=1), and " + broadSearchHint + ".",
       {
         entityName: z
           .string()
@@ -458,8 +461,9 @@ export class AcumaticaMcpServer {
   }
 
   /**
-   * Annotate every registered tool and hide writer tools while the writes
-   * kill switch is off.
+   * Annotate every registered tool, and disable the writer tools while the
+   * writes kill switch is off and the GI tools unless they are turned on.
+   * A disabled tool is not listed and can't be called.
    *
    * - readOnlyHint is what Microsoft 365 Copilot federated connectors require
    *   before they will enable a tool; Claude treats it as a hint only.
@@ -477,6 +481,9 @@ export class AcumaticaMcpServer {
     );
     if (!enabled) {
       for (const name of writerNames) this.registeredTools.get(name)?.disable();
+    }
+    if (!giToolsEnabled(this.appEnv.ACUMATICA_GI_TOOLS)) {
+      for (const name of GI_TOOL_NAMES) this.registeredTools.get(name)?.disable();
     }
   }
 

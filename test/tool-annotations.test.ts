@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { annotationsFor, titleFromName, writesEnabled, NON_WRITER_MUTATING_TOOLS } from "../src/tools/tool-annotations.ts";
+import { annotationsFor, titleFromName, giToolsEnabled, writesEnabled, NON_WRITER_MUTATING_TOOLS } from "../src/tools/tool-annotations.ts";
 // The registries use extensionless imports that the strip-types runner cannot
 // resolve, so the writer set is pinned here. If a writer is added to
 // WRITER_TOOLS, add it here too; index.ts derives the real set at runtime.
@@ -50,6 +50,12 @@ test("clear_cache is not labelled read-only", () => {
 test("titles", () => {
   assert.equal(titleFromName("acumatica_get_project_budget"), "Get Project Budget");
   assert.equal(titleFromName("acumatica_explain_gi_xml"), "Explain GI XML");
+});
+
+test("Generic Inquiry tools are off unless set to true", () => {
+  assert.equal(giToolsEnabled("true"), true);
+  assert.equal(giToolsEnabled(" TRUE "), true);
+  for (const value of [undefined, "", "false", "1"]) assert.equal(giToolsEnabled(value), false);
 });
 
 test("writesEnabled matches runWriter kill-switch rule", () => {

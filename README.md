@@ -10,7 +10,7 @@ Each user authenticates with their own Acumatica credentials. Their Acumatica ro
 
 ## Features
 
-- **51 tools** -- 38 read-only lookups + 6 utility/discovery + 4 schema-knowledge + 2 documentation + 1 write tool (Customer create/update, disabled by default and hidden from clients until enabled) (see [Available Tools](#available-tools))
+- **51 tools** -- 38 read-only lookups + 6 utility/discovery + 4 schema-knowledge + 2 documentation + 1 write tool (Customer create/update, disabled by default and hidden from clients until enabled). The 3 Generic Inquiry tools are also off by default (see [Available Tools](#available-tools))
 - **Per-user OAuth** -- users log in with their Acumatica credentials (or SSO)
 - **Role-based access** -- Acumatica's security model governs what each user sees
 - **Access gate** -- only users who can read a designated canary Generic Inquiry can connect (restrict it however you like; a marker role such as `MCP Access` is the recommended way)
@@ -96,7 +96,9 @@ Before a user can access the AI tools, the login flow runs an **access gate**: i
 
 > The canary GI name is configurable via the `ACUMATICA_CANARY_GI` variable (default `MCPAccess`). Set it in `.env`.
 
-#### Generic Inquiry exposure to AI (strongly recommended)
+#### Generic Inquiry tools (off by default)
+
+The three tools that list, describe and run Generic Inquiries are hidden unless you set `ACUMATICA_GI_TOOLS='true'` in `.env`. The `MCPAccess` login check works either way. While the tools are off, purchase orders, shipments and physical inventory counts can only be looked up by key, because Acumatica can't search them reliably any other way. If you turn the tools on, set up the exposure gate below too.
 
 A mature Acumatica instance can have **hundreds** of Generic Inquiries, most built for human screens (wide report grids, dashboards, ad-hoc queries). Exposing all of them to the assistant floods its context and makes it pick the wrong inquiry — and, worse, a **parameterized GI exposed via OData returns silently wrong data**: queried without its parameters, Acumatica returns default/unfiltered rows with **no error**, which the model cannot detect. The **GI exposure gate** flips this to opt-in: you tag the GIs that are genuinely useful *and correct* for an AI agent to query (`ExposedToMCP`), and the model sees only those.
 
@@ -268,11 +270,11 @@ Microsoft's reference: [Set up custom federated connectors](https://learn.micros
 ### Utility / Discovery
 | Tool | Description |
 |------|-------------|
-| `acumatica_run_inquiry` | Execute any configured Generic Inquiry (GI) with filtering |
+| `acumatica_run_inquiry` | Execute any configured Generic Inquiry (GI) with filtering (off by default) |
 | `acumatica_list_entities` | List/search any entity with OData filtering, sorting, field selection |
 | `acumatica_describe_entity` | Discover fields, types, and sub-entities for any entity |
-| `acumatica_list_generic_inquiries` | List available GIs exposed via OData |
-| `acumatica_describe_inquiry` | Infer field schema for a GI before running it |
+| `acumatica_list_generic_inquiries` | List available GIs exposed via OData (off by default) |
+| `acumatica_describe_inquiry` | Infer field schema for a GI before running it (off by default) |
 | `acumatica_clear_cache` | Clear cached metadata when schemas change |
 
 ### Schema Knowledge (offline schema discovery, see [Schema Knowledge](docs/schema-discovery.md); the three index-backed tools require the schema index — `acumatica_explain_gi_xml` is always available)
@@ -294,7 +296,7 @@ Microsoft's reference: [Set up custom federated connectors](https://learn.micros
 |------|-------------|
 | `acumatica_create_or_update_customer` | Create or update a Customer via PUT-as-upsert, with dry-run preview and `confirm` gate |
 
-> **Tip:** Use `acumatica_describe_entity` first to discover available fields, then `acumatica_list_entities` to search/filter. For Generic Inquiries, use `acumatica_list_generic_inquiries` to find GI names and `acumatica_describe_inquiry` to see available fields. See [docs/example-prompts.md](docs/example-prompts.md) for usage patterns.
+> **Tip:** Use `acumatica_describe_entity` first to discover available fields, then `acumatica_list_entities` to search/filter. If the Generic Inquiry tools are on, use `acumatica_list_generic_inquiries` to find GI names and `acumatica_describe_inquiry` to see available fields. See [docs/example-prompts.md](docs/example-prompts.md) for usage patterns.
 
 ## Documentation
 
